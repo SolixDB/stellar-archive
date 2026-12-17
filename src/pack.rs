@@ -3,9 +3,10 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use md5::Md5;
+use object_store::http::{HttpBuilder, HttpStore};
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart, path::Path};
 use sha2::{Digest, Sha256};
-use stellar_engine::{DataLake, decode_batch, ledger_sequence};
+use stellar_engine::{DataLake, PUBNET_URL, decode_batch, ledger_sequence};
 use stellar_xdr::{LedgerCloseMeta, Limits, WriteXdr};
 
 use crate::PACKER;
@@ -129,8 +130,9 @@ async fn write_lcm(
     let mut offsets = Vec::with_capacity((last - first + 1) as usize);
     let mut headers = Vec::with_capacity(offsets.capacity());
     let mut prev = opts.prev_hash;
+    let lake_http = HttpBuilder::new().with_url(PUBNET_URL).build()?;
     let mut fetches = stream::iter(first..=last)
-        .map(|ledger| fetch_one(lake, ledger))
+        .map(|ledger| fetch_one(lake, &lake_http, ledger))
         .buffered(opts.concurrency);
 
     for ledger in first..=last {
@@ -178,14 +180,21 @@ async fn write_lcm(
 }
 
 /// Fetches one ledger, checks MD5 against the lake's ETag, then decodes and checks it off the async threads.
-async fn fetch_one(lake: &DataLake, ledger: u32) -> Result<Option<Fetched>> {
-    // 1. Fetch; a 404 is fine only for ledgers 0 and 1.
-    let (record, etag) = match lake.fetch_with_etag(ledger).await {
-        Ok(found) => found,
-        Err(stellar_engine::Error::NotFound { .. }) if ledger < 2 => return Ok(None),
-        Err(stellar_engine::Error::NotFound { .. }) => return Err(Error::MissingLedger(ledger)),
+async fn fetch_one(lake: &DataLake, lake_http: &HttpStore, ledger: u32) -> Result<Option<Fetched>> {
+    // 1. Fetch; a 404 is fine only for ledgers 0 and 1. The engine gives the key, object_store the ETag.
+    let got = match lake_http.get(&Path::from(lake.object_key(ledger))).await {
+        Ok(got) => got,
+        Err(object_store::Error::NotFound { .. }) if ledger < 2 => return Ok(None),
+        Err(object_store::Error::NotFound { .. }) => return Err(Error::MissingLedger(ledger)),
         Err(e) => return Err(e.into()),
     };
+    let etag = got
+        .meta
+        .e_tag
+        .clone()
+        .map(|e| e.trim_matches('"').to_string());
+    let record = got.bytes().await?;
+
     // 2. The lake's ETag is the object's MD5: proves we got the bytes it stored.
     let md5 = hex(&Md5::digest(&record));
     if etag.as_deref() != Some(md5.as_str()) {

@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use stellar_archive::{
-    ChunkInfo, Error, PACKER, PackOptions, hex, open_store, pack_chunk, read_hdr, read_idx,
-    reindex, write_hdr, write_idx,
+    ChunkInfo, Error, PACKER, PackOptions, hex, ledger_entries, open_store, pack_chunk, read_hdr,
+    read_idx, read_work_file, reindex, write_hdr, write_idx, write_work_file,
 };
-use stellar_engine::{DataLake, PUBNET_PASSPHRASE, PUBNET_URL};
+use stellar_engine::{DataLake, PUBNET_PASSPHRASE, PUBNET_URL, decode_batch, network_id};
 
 const LAST: u32 = 499;
 
@@ -146,4 +146,50 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
             }
         })
         .collect()
+}
+
+/// The work files `pack` writes equal a rebuild from the `.lcm` alone, and hold real entries.
+#[tokio::test]
+#[ignore = "live: SDF lake"]
+async fn work_files_match_rebuild_from_lcm() {
+    // 1. 100 recent ledgers: chunk 0's early ledgers have no transactions.
+    const CHUNK: u32 = 4092;
+    const FIRST: u32 = CHUNK * 16_000;
+    let dir = temp_dir("work");
+    pack(&dir, CHUNK, FIRST + 99).await.unwrap();
+    let lcm = std::fs::read(dir.join("pubnet/v1/chunks/004092.lcm")).unwrap();
+    let sha: [u8; 32] = Sha256::digest(&lcm).into();
+
+    // 2. Rebuild: every record in the .lcm, decoded, through the same entry rules.
+    let (offsets, _) = reindex(&lcm).unwrap();
+    let (mut tx, mut accounts) = (Vec::new(), Vec::new());
+    for o in offsets.iter().filter(|o| o.len > 0) {
+        let record = &lcm[o.offset as usize..][..o.len as usize];
+        let batch = decode_batch(record).unwrap();
+        let (t, a) =
+            ledger_entries(&batch.ledger_close_metas[0], network_id(PUBNET_PASSPHRASE)).unwrap();
+        tx.extend(t);
+        accounts.extend(a);
+    }
+
+    // 3. Same bytes as pack wrote, and the reader accepts them.
+    let net = PUBNET_PASSPHRASE;
+    for (index, kind, entries) in [
+        ("txidx", "tx-ledger", &mut tx),
+        ("acctidx", "account-ledger", &mut accounts),
+    ] {
+        let file = std::fs::read(dir.join(format!("work/{index}/004092.idx"))).unwrap();
+        assert_eq!(
+            write_work_file(kind, net, FIRST, &sha, PACKER, entries),
+            file,
+            "{index} differs from a rebuild"
+        );
+        let read = read_work_file(&file, kind, net, FIRST, Some(&sha)).unwrap();
+        assert!(
+            read.len() > 100 * 300,
+            "{index}: only {} entries",
+            read.len()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
