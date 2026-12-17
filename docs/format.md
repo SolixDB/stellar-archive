@@ -1,8 +1,8 @@
-# Archive format (v1, draft)
+# Archive format (v1)
 
 Every Stellar ledger from genesis to the live tip, repacked from the SDF data lake into one big file per ~day, so a reader can jump to any ledger or stream any range with HTTP range requests. The same file tree works on local disk, Backblaze B2 (behind a Cloudflare Worker), S3 or any HTTP mirror; a mirror is a plain copy.
 
-Status: v1, draft. What has been tested: [Verification](#verification).
+Status: v1, frozen 2026-12-17. Layouts and `extract = 1` change only as [Versions](#versions) allows. What has been tested: [Verification](#verification).
 
 ## At a glance
 
@@ -218,7 +218,7 @@ Rules version `extract = 1`. Both indexes are defined on the ledger's XDR alone.
 
   An address is its strkey text (`G…`, `C…`, `M…`). A muxed account counts under its `M…` strkey **and** its base `G…` account. One entry per (address, ledger).
 
-  Not in `extract = 1` (candidates for `extract = 2`, built from the same `.lcm` files): claimable balance (`B…`) and liquidity pool (`L…`) IDs, and counterparties of offers filled by someone else's trade.
+  Not in `extract = 1` (candidates for `extract = 2`, built from the same `.lcm` files): claimable balance (`B…`) and liquidity pool (`L…`) IDs, muxed contract addresses (`ScAddress` of type muxed contract), and counterparties of offers filled by someone else's trade.
 
 ### Entries and shards
 
@@ -452,6 +452,10 @@ Every claim this design rests on, tested on real data on 2026-12-16.
 | V12 | Sizes across all of history | 14 samples, ledger 2 to 65M; totals in [Scope](#scope). Replaced an earlier guess that was ~3× too low for the account index |
 | V13 | Every era decodes | All 7,000 sampled ledgers from 2015 to 2026 decoded with `stellar-xdr` 30 |
 | V14 | Platform limits | Read from Cloudflare and Backblaze docs: Workers 128 MB, cache limit 512 MB, CDN terms for large files, R2 equal part sizes, B2 pricing |
+| V15 | Packing is deterministic and checks every ledger | Chunk 0 (16,000 ledgers) packed 3 times: identical bytes. Chunk 4092 (16,000 ledgers of 2026, 2.88 GB): one ledger per object, ETag = MD5, sha256 of the header = hash, `previousLedgerHash` chain, on every ledger |
+| V16 | `.idx` and `.hdr` rebuild from the `.lcm` alone | Byte for byte for the whole of chunks 0 and 4092 |
+| V17 | Lookup entries follow `extract = 1` | Chunk 4092: entries built while packing equal a rebuild from the `.lcm`; each one worked out independently from the XDR is present: 1,347,701 fee-bump inner hashes, 22,384 muxed accounts (`M…` and `G…`), 35,359 rule 7 targets. ~400 tx keys and ~490 account entries per ledger. Not yet seen in real ledgers: muxed event topics; `RevokeSponsorship` of an account, offer, data entry or signer |
+| V18 | B2 multipart and ranged reads | A short last part is accepted; an aborted upload leaves no object; ranged reads return the packed bytes exactly |
 
 ## Why this shape
 
