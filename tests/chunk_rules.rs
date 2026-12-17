@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use sha2::{Digest, Sha256};
 use stellar_archive::{
-    Entry, PUBNET_PASSPHRASE, account_key, decode_batch, match_envelopes, network_id, read_idx,
-    read_work_file, tx_key,
+    Entry, PUBNET_PASSPHRASE, account_key, decode_batch, match_envelopes, network_id,
+    read_chunk_index, read_idx, tx_key,
 };
 use stellar_xdr::{
     AccountId, ContractEventBody, FeeBumpTransactionInnerTx, LedgerCloseMeta, LedgerKey,
@@ -173,19 +173,19 @@ fn rare_rules_hold_on_a_full_chunk() {
     let net = PUBNET_PASSPHRASE;
     let idx = std::fs::read(format!("{dir}/{CHUNK}.idx")).unwrap();
     let offsets = read_idx(&idx, net, FIRST, Some(&sha)).unwrap();
-    let work = |index: &str, kind: &str| -> HashSet<Entry> {
-        let file = std::fs::read(format!("out/work/{index}/{CHUNK}.idx")).unwrap();
-        read_work_file(&file, kind, net, FIRST, Some(&sha))
+    let index = |ext: &str, kind: &str| -> HashSet<Entry> {
+        let file = std::fs::read(format!("{dir}/{CHUNK}.{ext}")).unwrap();
+        read_chunk_index(&file, kind, net, FIRST, Some(&sha))
             .unwrap()
             .into_iter()
             .collect()
     };
     let (tx, accounts) = (
-        work("txidx", "tx-ledger"),
-        work("acctidx", "account-ledger"),
+        index("txidx", "tx-ledger"),
+        index("acctidx", "account-ledger"),
     );
 
-    // 2. Every ledger, split across threads: what it must list vs what the work files hold.
+    // 2. Every ledger, split across threads: what it must list vs what the index files hold.
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
     let parts: Vec<_> = offsets
         .chunks(offsets.len().div_ceil(threads))

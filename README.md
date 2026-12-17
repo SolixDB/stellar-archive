@@ -7,15 +7,15 @@ The format is the contract, not this tool: [`docs/format.md`](docs/format.md) (v
 ## What one chunk is
 
 ```
-pubnet/v1/chunks/004092.lcm    the ledgers: the SDF data lake's records, unchanged, behind a small header
-pubnet/v1/chunks/004092.idx    where each ledger starts in the .lcm (12 bytes per ledger)
-pubnet/v1/chunks/004092.hdr    each ledger's hash and close time (40 bytes per ledger)
-pubnet/v1/chunks/004092.json   sizes and sha256 of the three files above
-work/txidx/004092.idx          the chunk's tx-hash index entries (merged into the public indexes later)
-work/acctidx/004092.idx        the chunk's account index entries
+pubnet/v1/chunks/004092.lcm      the ledgers: the SDF data lake's records, unchanged, behind a small header
+pubnet/v1/chunks/004092.idx      where each ledger starts in the .lcm (12 bytes per ledger)
+pubnet/v1/chunks/004092.hdr      each ledger's hash and close time (40 bytes per ledger)
+pubnet/v1/chunks/004092.txidx    the chunk's tx-hash index entries
+pubnet/v1/chunks/004092.acctidx  the chunk's account index entries
+pubnet/v1/chunks/004092.json     sizes and sha256 of the five files above
 ```
 
-`zstd -d` reads a `.lcm` as-is. The `.idx` and `.hdr` can always be rebuilt from the `.lcm` alone.
+`zstd -d` reads a `.lcm` as-is. The `.idx`, `.hdr`, `.txidx` and `.acctidx` can always be rebuilt from the `.lcm` alone (`reindex`). The index files are kept, never deleted: the archive-wide lookup indexes are merged from them.
 
 ## Use
 

@@ -1,7 +1,7 @@
-//! Offline: index keys and the work file layout.
+//! Offline: index keys and the chunk index file layout.
 
 use stellar_archive::PUBNET_PASSPHRASE;
-use stellar_archive::{Entry, Header, account_key, read_work_file, tx_key, write_work_file};
+use stellar_archive::{Entry, Header, account_key, read_chunk_index, tx_key, write_chunk_index};
 
 const NET: &str = PUBNET_PASSPHRASE;
 const FIRST: u32 = 65_472_000;
@@ -35,18 +35,18 @@ fn messy_entries() -> (Vec<Entry>, Vec<Entry>) {
 }
 
 #[test]
-fn work_file_is_sorted_deduped_with_fence_table() {
+fn chunk_index_is_sorted_deduped_with_fence_table() {
     let (mut messy, sorted) = messy_entries();
-    let file = write_work_file("account-ledger", NET, FIRST, &SHA, "p", &mut messy);
+    let file = write_chunk_index("account-ledger", NET, FIRST, &SHA, Some("p"), &mut messy);
 
     // 1. Header: spec keys in spec order.
-    let (header, h) = Header::parse(&file, "work").unwrap();
+    let (header, h) = Header::parse(&file, "chunk index").unwrap();
     let sha_hex = "07".repeat(32);
     let expected = [
         ("kind", "account-ledger"),
         ("network", NET),
         ("extract", "1"),
-        ("level", "work"),
+        ("level", "chunk"),
         ("generation", "0"),
         ("shard", "0"),
         ("shard_bits", "0"),
@@ -74,18 +74,19 @@ fn work_file_is_sorted_deduped_with_fence_table() {
     assert_eq!(entries, sorted);
 
     // 4. The reader gives the same entries back.
-    let read = read_work_file(&file, "account-ledger", NET, FIRST, Some(&SHA)).unwrap();
+    let read = read_chunk_index(&file, "account-ledger", NET, FIRST, Some(&SHA)).unwrap();
     assert_eq!(read, sorted);
 }
 
 #[test]
-fn work_file_without_entries_is_header_only() {
-    let file = write_work_file("tx-ledger", NET, 0, &SHA, "p", &mut Vec::new());
-    let (header, h) = Header::parse(&file, "work").unwrap();
+fn chunk_index_without_entries_or_packer_is_header_only() {
+    let file = write_chunk_index("tx-ledger", NET, 0, &SHA, None, &mut Vec::new());
+    let (header, h) = Header::parse(&file, "chunk index").unwrap();
     assert_eq!(header.get("count"), Some("0"));
+    assert_eq!(header.get("packer"), None, "packer is optional provenance");
     assert_eq!(file.len(), h);
     assert_eq!(
-        read_work_file(&file, "tx-ledger", NET, 0, None).unwrap(),
+        read_chunk_index(&file, "tx-ledger", NET, 0, None).unwrap(),
         vec![]
     );
 }
@@ -93,8 +94,8 @@ fn work_file_without_entries_is_header_only() {
 #[test]
 fn reader_rejects_the_wrong_file() {
     let (mut messy, _) = messy_entries();
-    let file = write_work_file("tx-ledger", NET, FIRST, &SHA, "p", &mut messy);
-    let read = |bytes: &[u8], kind, first, sha| read_work_file(bytes, kind, NET, first, sha);
+    let file = write_chunk_index("tx-ledger", NET, FIRST, &SHA, Some("p"), &mut messy);
+    let read = |bytes: &[u8], kind, first, sha| read_chunk_index(bytes, kind, NET, first, sha);
     assert!(
         read(&file, "tx-ledger", FIRST, Some(&SHA)).is_ok(),
         "control"
@@ -110,7 +111,25 @@ fn reader_rejects_the_wrong_file() {
         "size"
     );
     assert!(
-        read_work_file(&file, "tx-ledger", "other", FIRST, None).is_err(),
+        read_chunk_index(&file, "tx-ledger", "other", FIRST, None).is_err(),
         "network"
     );
+
+    // A file from before chunk index files (`level = work`): same layout, refused.
+    let (header, h) = Header::parse(&file, "chunk index").unwrap();
+    let pairs = header
+        .pairs
+        .into_iter()
+        .map(|(k, v)| {
+            if k == "level" {
+                (k, "work".into())
+            } else {
+                (k, v)
+            }
+        })
+        .collect();
+    let mut old = Vec::new();
+    Header::new(pairs).unwrap().write(&mut old);
+    old.extend_from_slice(&file[h..]);
+    assert!(read(&old, "tx-ledger", FIRST, None).is_err(), "level");
 }

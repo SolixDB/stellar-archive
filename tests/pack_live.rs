@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use stellar_archive::{
-    ChunkInfo, Error, Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, decode_batch, hex,
-    ledger_entries, network_id, open_store, pack_chunk, read_hdr, read_idx, read_work_file,
-    reindex, write_hdr, write_idx, write_work_file,
+    ChunkInfo, Error, Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, hex, open_store,
+    pack_chunk, read_chunk_index, read_hdr, read_idx, reindex,
 };
 
 const LAST: u32 = 499;
@@ -43,7 +42,7 @@ async fn short_range_packs_deterministically() {
     let (a, b) = (temp_dir("a"), temp_dir("b"));
     pack(&a, 0, LAST).await.unwrap();
     pack(&b, 0, LAST).await.unwrap();
-    for ext in ["lcm", "idx", "hdr"] {
+    for ext in ["lcm", "idx", "hdr", "txidx", "acctidx"] {
         assert_eq!(
             read(&a, ext),
             read(&b, ext),
@@ -85,6 +84,8 @@ async fn json_matches_files() {
         ("lcm", &info.files.lcm),
         ("idx", &info.files.idx),
         ("hdr", &info.files.hdr),
+        ("txidx", &info.files.txidx),
+        ("acctidx", &info.files.acctidx),
     ] {
         let bytes = read(&dir, ext);
         assert_eq!(bytes.len() as u64, file.size, ".{ext} size");
@@ -94,7 +95,7 @@ async fn json_matches_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The packed `.lcm` alone rebuilds the `.idx` and `.hdr` pack wrote, byte for byte.
+/// The packed `.lcm` alone rebuilds all four derived files pack wrote, byte for byte.
 #[tokio::test]
 #[ignore = "live: SDF lake"]
 async fn reindex_matches_pack() {
@@ -102,16 +103,11 @@ async fn reindex_matches_pack() {
     pack(&dir, 0, LAST).await.unwrap();
     let lcm = read(&dir, "lcm");
     let sha: [u8; 32] = Sha256::digest(&lcm).into();
-    let (offsets, headers) = reindex(&lcm).unwrap();
-    let net = PUBNET_PASSPHRASE;
-    assert_eq!(
-        write_idx(net, 0, &sha, Some(PACKER), &offsets),
-        read(&dir, "idx")
-    );
-    assert_eq!(
-        write_hdr(net, 0, &sha, Some(PACKER), &headers),
-        read(&dir, "hdr")
-    );
+    let rebuilt = reindex(lcm.as_slice()).unwrap();
+    assert_eq!(rebuilt.data_sha256, sha);
+    for (ext, bytes) in rebuilt.files(Some(PACKER)) {
+        assert_eq!(bytes, read(&dir, ext), ".{ext} differs from a rebuild");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -144,48 +140,57 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The work files `pack` writes equal a rebuild from the `.lcm` alone, and hold real entries.
+/// On recent ledgers: the chunk index files `pack` writes equal a rebuild from the `.lcm` alone,
+/// hold real entries, and nothing is written outside the chunk folder.
 #[tokio::test]
 #[ignore = "live: SDF lake"]
-async fn work_files_match_rebuild_from_lcm() {
-    // 1. 100 recent ledgers: chunk 0's early ledgers have no transactions.
+async fn chunk_index_files_match_rebuild_from_lcm() {
+    // 1. 100 recent ledgers: chunk 0's early ledgers have almost no transactions.
     const CHUNK: u32 = 4092;
     const FIRST: u32 = CHUNK * 16_000;
-    let dir = temp_dir("work");
+    let dir = temp_dir("chunkidx");
     pack(&dir, CHUNK, FIRST + 99).await.unwrap();
-    let lcm = std::fs::read(dir.join("pubnet/v1/chunks/004092.lcm")).unwrap();
+    let chunk = dir.join("pubnet/v1/chunks");
+    let lcm = std::fs::read(chunk.join("004092.lcm")).unwrap();
     let sha: [u8; 32] = Sha256::digest(&lcm).into();
 
-    // 2. Rebuild: every record in the .lcm, decoded, through the same entry rules.
-    let (offsets, _) = reindex(&lcm).unwrap();
-    let (mut tx, mut accounts) = (Vec::new(), Vec::new());
-    for o in offsets.iter().filter(|o| o.len > 0) {
-        let record = &lcm[o.offset as usize..][..o.len as usize];
-        let batch = decode_batch(record).unwrap();
-        let (t, a) =
-            ledger_entries(&batch.ledger_close_metas[0], network_id(PUBNET_PASSPHRASE)).unwrap();
-        tx.extend(t);
-        accounts.extend(a);
+    // 2. Same bytes as a rebuild, and the reader accepts them.
+    let net = PUBNET_PASSPHRASE;
+    let rebuilt = reindex(lcm.as_slice()).unwrap().files(Some(PACKER));
+    for (ext, bytes) in rebuilt {
+        let file = std::fs::read(chunk.join(format!("004092.{ext}"))).unwrap();
+        assert_eq!(bytes, file, ".{ext} differs from a rebuild");
+        let kind = match ext {
+            "txidx" => "tx-ledger",
+            "acctidx" => "account-ledger",
+            _ => continue,
+        };
+        let entries = read_chunk_index(&file, kind, net, FIRST, Some(&sha)).unwrap();
+        assert!(
+            entries.len() > 100 * 300,
+            ".{ext}: only {} entries",
+            entries.len()
+        );
     }
 
-    // 3. Same bytes as pack wrote, and the reader accepts them.
-    let net = PUBNET_PASSPHRASE;
-    for (index, kind, entries) in [
-        ("txidx", "tx-ledger", &mut tx),
-        ("acctidx", "account-ledger", &mut accounts),
-    ] {
-        let file = std::fs::read(dir.join(format!("work/{index}/004092.idx"))).unwrap();
-        assert_eq!(
-            write_work_file(kind, net, FIRST, &sha, PACKER, entries),
-            file,
-            "{index} differs from a rebuild"
-        );
-        let read = read_work_file(&file, kind, net, FIRST, Some(&sha)).unwrap();
-        assert!(
-            read.len() > 100 * 300,
-            "{index}: only {} entries",
-            read.len()
-        );
-    }
+    // 3. Six files, all in the chunk folder.
+    let mut files = walk(&dir);
+    files.sort();
+    let names: Vec<_> = files
+        .iter()
+        .map(|f| f.strip_prefix(&chunk).unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "004092.acctidx",
+            "004092.hdr",
+            "004092.idx",
+            "004092.json",
+            "004092.lcm",
+            "004092.txidx"
+        ]
+        .map(Path::new)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

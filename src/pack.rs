@@ -8,12 +8,13 @@ use stellar_xdr::{Limits, WriteXdr};
 
 use crate::PACKER;
 use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, FileInfo, Files, chunk_path, first_ledger};
-use crate::entries::{Entry, ledger_entries, write_work_file};
+use crate::entries::{Entry, ledger_entries};
 use crate::error::{Error, Result};
 use crate::header::format_err;
 use crate::lake::Lake;
 use crate::lcm::write_file_header;
-use crate::ledgers::{HeaderEntry, Offset, header_entry, hex, write_hdr, write_idx};
+use crate::ledgers::{HeaderEntry, Offset, header_entry, hex};
+use crate::reindex::Derived;
 use crate::xdr::{decode_batch, history_entry, ledger_sequence, network_id};
 
 const PART_SIZE: usize = 64 << 20;
@@ -41,12 +42,9 @@ struct Fetched {
 
 /// What writing the `.lcm` produced.
 struct Lcm {
-    offsets: Vec<Offset>,
-    headers: Vec<HeaderEntry>,
+    derived: Derived,
     sha256: [u8; 32],
     size: u64,
-    tx: Vec<Entry>,
-    accounts: Vec<Entry>,
 }
 
 pub async fn pack_chunk(
@@ -71,52 +69,39 @@ pub async fn pack_chunk(
     };
     upload.finish().await?;
 
-    // 2. The small files, bound to the .lcm by its sha256.
-    let idx = write_idx(network, first, &lcm.sha256, Some(PACKER), &lcm.offsets);
-    let hdr = write_hdr(network, first, &lcm.sha256, Some(PACKER), &lcm.headers);
+    // 2. The derived files, bound to the .lcm by its sha256: written through the same code as
+    //    `reindex`, so a rebuild from the .lcm alone gives the same bytes.
+    let headers = &lcm.derived.headers;
+    let (first_hash, last_hash) = (hex(&headers[0].hash), hex(&headers[headers.len() - 1].hash));
+    let derived = lcm.derived.files(network, first, &lcm.sha256, Some(PACKER));
+    let info = |i: usize| file_info(&derived[i].1);
     let files = Files {
         lcm: FileInfo {
             size: lcm.size,
             sha256: hex(&lcm.sha256),
         },
-        idx: file_info(&idx),
-        hdr: file_info(&hdr),
+        idx: info(0),
+        hdr: info(1),
+        txidx: info(2),
+        acctidx: info(3),
     };
-    store.put(&path("idx"), idx.into()).await?;
-    store.put(&path("hdr"), hdr.into()).await?;
+    for (ext, bytes) in derived {
+        store.put(&path(ext), bytes.into()).await?;
+    }
 
-    // 3. The chunk's index entries as work files, outside the public tree, bound to the .lcm too.
-    let (mut tx, mut accounts) = (lcm.tx, lcm.accounts);
-    let txidx = write_work_file("tx-ledger", network, first, &lcm.sha256, PACKER, &mut tx);
-    let acctidx = write_work_file(
-        "account-ledger",
-        network,
-        first,
-        &lcm.sha256,
-        PACKER,
-        &mut accounts,
-    );
-    let (txidx_size, acctidx_size) = (txidx.len() as u64, acctidx.len() as u64);
-    store
-        .put(&work_path("txidx", opts.chunk), txidx.into())
-        .await?;
-    store
-        .put(&work_path("acctidx", opts.chunk), acctidx.into())
-        .await?;
-
-    // 4. Every object has the size we wrote, then {id}.json last.
-    for (object, size) in [
-        (path("lcm"), files.lcm.size),
-        (path("idx"), files.idx.size),
-        (path("hdr"), files.hdr.size),
-        (work_path("txidx", opts.chunk), txidx_size),
-        (work_path("acctidx", opts.chunk), acctidx_size),
+    // 3. Every object has the size we wrote, then {id}.json last.
+    for (ext, size) in [
+        ("lcm", files.lcm.size),
+        ("idx", files.idx.size),
+        ("hdr", files.hdr.size),
+        ("txidx", files.txidx.size),
+        ("acctidx", files.acctidx.size),
     ] {
-        let stored = store.head(&object).await?.size;
+        let stored = store.head(&path(ext)).await?.size;
         if stored != size {
             return Err(format_err(
                 "store",
-                format!("{object} is {stored} bytes, wrote {size}"),
+                format!("{} is {stored} bytes, wrote {size}", path(ext)),
             ));
         }
     }
@@ -125,8 +110,8 @@ pub async fn pack_chunk(
         first,
         last,
         prev_hash: hex(&opts.prev_hash.unwrap_or_default()),
-        first_hash: hex(&lcm.headers[0].hash),
-        last_hash: hex(&lcm.headers[lcm.headers.len() - 1].hash),
+        first_hash,
+        last_hash,
         files,
         packer: PACKER.into(),
         packed_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
@@ -152,9 +137,12 @@ async fn write_lcm(
     upload.write(&header);
 
     // 2. Fetch in parallel; `buffered` hands results back in ledger order.
-    let mut offsets = Vec::with_capacity((last - first + 1) as usize);
-    let mut headers = Vec::with_capacity(offsets.capacity());
-    let (mut tx, mut accounts) = (Vec::new(), Vec::new());
+    let count = (last - first + 1) as usize;
+    let mut d = Derived {
+        offsets: Vec::with_capacity(count),
+        headers: Vec::with_capacity(count),
+        ..Derived::default()
+    };
     let mut prev = opts.prev_hash;
     let net = network_id(network);
     let mut fetches = stream::iter(first..=last)
@@ -172,11 +160,11 @@ async fn write_lcm(
             accounts: ledger_accounts,
         }) = fetched
         else {
-            offsets.push(Offset {
+            d.offsets.push(Offset {
                 offset: size,
                 len: 0,
             });
-            headers.push(HeaderEntry::default());
+            d.headers.push(HeaderEntry::default());
             continue;
         };
         // 4. Hash chain: this ledger's previousLedgerHash = the hash of the one before.
@@ -189,25 +177,22 @@ async fn write_lcm(
         prev = Some(entry.hash);
 
         // 5. Record the entry and stream the bytes out; at most UPLOADS parts in flight.
-        offsets.push(Offset {
+        d.offsets.push(Offset {
             offset: size,
             len: record.len() as u32,
         });
-        headers.push(entry);
-        tx.extend(ledger_tx);
-        accounts.extend(ledger_accounts);
+        d.headers.push(entry);
+        d.tx.extend(ledger_tx);
+        d.accounts.extend(ledger_accounts);
         sha.update(&record);
         size += record.len() as u64;
         upload.wait_for_capacity(UPLOADS).await?;
         upload.put(record);
     }
     Ok(Lcm {
-        offsets,
-        headers,
+        derived: d,
         sha256: sha.finalize().into(),
         size,
-        tx,
-        accounts,
     })
 }
 
@@ -263,12 +248,6 @@ fn check_ledger(record: Bytes, net: [u8; 32], ledger: u32) -> Result<Fetched> {
         tx,
         accounts,
     })
-}
-
-// TODO(8.3): write `chunks/{id}.txidx` / `.acctidx` with chunk_path, list them in `files`, drop work_path.
-/// `work/txidx/004092.idx`: merged into the public indexes later, then deleted.
-fn work_path(index: &str, chunk: u32) -> Path {
-    Path::from(format!("work/{index}/{chunk:06}.idx"))
 }
 
 fn file_info(bytes: &[u8]) -> FileInfo {

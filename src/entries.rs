@@ -1,10 +1,10 @@
-//! Tx and account index entries, and the per-chunk work files (docs/format.md, "Lookup indexes").
+//! Tx and account index entries, and the per-chunk index files (docs/format.md, "Lookup indexes").
 //!
 //! Entry: key u64 LE, ledger u32 LE (12 bytes). Sorted by (key, ledger), no duplicates.
-//! Work file: shared header in spec order (kind = tx-ledger | account-ledger, network, extract = 1,
-//! level = work, generation = 0, shard = 0, shard_bits = 0, count, block = 1024, first, data_sha256, packer),
-//! then the fence table (first entry of each 1,024-entry block), then the entries.
-//! Paths: `work/txidx/{chunk:06}.idx`, `work/acctidx/{chunk:06}.idx` (outside `{network}/v1/`).
+//! Chunk index file: shared header in spec order (kind = tx-ledger | account-ledger, network, extract = 1,
+//! level = chunk, generation = 0, shard = 0, shard_bits = 0, count, block = 1024, first, data_sha256,
+//! then `packer` when given), then the fence table (first entry of each 1,024-entry block), then the entries.
+//! Paths: `{network}/v1/chunks/{id:06}.txidx` and `.acctidx`, next to the chunk's `.lcm`; never deleted.
 
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
@@ -22,7 +22,8 @@ use crate::xdr::{ledger_sequence, match_envelopes};
 pub const ENTRY: usize = 12;
 pub const BLOCK: usize = 1024;
 const EXTRACT: &str = "1";
-const FILE: &str = "work file";
+const FILE: &str = "chunk index file";
+const LEVEL: &str = "chunk";
 
 /// Field order = sort order: key first, then ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -224,12 +225,12 @@ fn muxed(account: &MuxedAccount, out: &mut Vec<String>) {
 }
 
 /// Sorts and dedups `entries`, then writes header, fence table and entries.
-pub fn write_work_file(
+pub fn write_chunk_index(
     kind: &str,
     network: &str,
     first: u32,
     data_sha256: &[u8; 32],
-    packer: &str,
+    packer: Option<&str>,
     entries: &mut Vec<Entry>,
 ) -> Vec<u8> {
     // 1. Sorted by (key, ledger), each once: lookups search it, merges walk it once.
@@ -239,12 +240,11 @@ pub fn write_work_file(
     // 2. Header: spec keys in spec order, so the same entries always give the same bytes.
     let (count, block) = (entries.len().to_string(), BLOCK.to_string());
     let (first, sha) = (first.to_string(), hex(data_sha256));
-    let header = Header::from_pairs(&[
+    let mut pairs = vec![
         ("kind", kind),
         ("network", network),
         ("extract", EXTRACT),
-        // TODO(8.1): `level` = `chunk`; rename to write_chunk_index / read_chunk_index.
-        ("level", "work"),
+        ("level", LEVEL),
         ("generation", "0"),
         ("shard", "0"),
         ("shard_bits", "0"),
@@ -252,9 +252,10 @@ pub fn write_work_file(
         ("block", &block),
         ("first", &first),
         ("data_sha256", &sha),
-        ("packer", packer),
-    ])
-    .expect("work header fits");
+    ];
+    pairs.extend(packer.map(|p| ("packer", p)));
+    // Our own keys and a network passphrase: always within the 255-byte limits.
+    let header = Header::from_pairs(&pairs).expect("chunk index header fits");
 
     // 3. Fence table (first entry of each block), then every entry.
     let fences = entries.len().div_ceil(BLOCK);
@@ -268,7 +269,7 @@ pub fn write_work_file(
 }
 
 /// Checks the header and size; returns the entries (the fence table is for readers that seek).
-pub fn read_work_file(
+pub fn read_chunk_index(
     bytes: &[u8],
     kind: &str,
     network: &str,
@@ -280,7 +281,7 @@ pub fn read_work_file(
     header.expect("kind", kind, FILE)?;
     header.expect("network", network, FILE)?;
     header.expect("extract", EXTRACT, FILE)?;
-    header.expect("level", "work", FILE)?;
+    header.expect("level", LEVEL, FILE)?;
     header.expect("block", &BLOCK.to_string(), FILE)?;
     header.expect("first", &first.to_string(), FILE)?;
     if let Some(sha) = data_sha256 {

@@ -12,7 +12,7 @@ pub fn first_ledger(chunk: u32) -> u32 {
     chunk * CHUNK_LEDGERS
 }
 
-/// `pubnet/v1/chunks/004092.lcm`. `ext` is `lcm`, `idx`, `hdr` or `json`.
+/// `pubnet/v1/chunks/004092.lcm`. `ext` is `lcm`, `idx`, `hdr`, `txidx`, `acctidx` or `json`.
 pub fn chunk_path(network_dir: &str, chunk: u32, ext: &str) -> String {
     format!("{network_dir}/v1/chunks/{chunk:06}.{ext}")
 }
@@ -35,10 +35,11 @@ pub struct ChunkInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Files {
-    // TODO(8.2): add `txidx` and `acctidx` after `hdr` (spec `{id}.json`).
     pub lcm: FileInfo,
     pub idx: FileInfo,
     pub hdr: FileInfo,
+    pub txidx: FileInfo,
+    pub acctidx: FileInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

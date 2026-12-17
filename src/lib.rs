@@ -14,7 +14,9 @@ mod store;
 mod xdr;
 
 pub use chunk::{CHUNK_LEDGERS, ChunkInfo, FileInfo, Files, chunk_of, chunk_path, first_ledger};
-pub use entries::{Entry, account_key, ledger_entries, read_work_file, tx_key, write_work_file};
+pub use entries::{
+    Entry, account_key, ledger_entries, read_chunk_index, tx_key, write_chunk_index,
+};
 pub use error::{Error, Result};
 pub use header::{Header, MAGIC, VERSION};
 pub use lake::{Lake, PUBNET_PASSPHRASE, PUBNET_URL};
@@ -23,7 +25,7 @@ pub use ledgers::{
     HeaderEntry, Offset, header_entry, hex, read_hdr, read_idx, write_hdr, write_idx,
 };
 pub use pack::{PackOptions, pack_chunk};
-pub use reindex::reindex;
+pub use reindex::{Derived, Reindexed, reindex};
 pub use store::open_store;
 pub use xdr::{decode_batch, history_entry, ledger_sequence, match_envelopes, network_id};
 

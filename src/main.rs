@@ -1,9 +1,7 @@
 use anyhow::Context;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use stellar_archive::{
-    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, open_store, pack_chunk,
-    read_file_header, reindex, write_hdr, write_idx,
+    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, open_store, pack_chunk, reindex,
 };
 
 const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR";
@@ -31,31 +29,18 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Writes `<out>/<stem>.idx` and `.hdr`, rebuilt from the `.lcm` alone.
+/// Writes `<out>/<stem>.idx`, `.hdr`, `.txidx` and `.acctidx`, rebuilt from the `.lcm` alone.
 fn reindex_file(lcm_path: &str, out: &str) -> anyhow::Result<()> {
-    // 1. The data file, and what its own header says about it.
-    let lcm = std::fs::read(lcm_path)?;
-    let (header, _) = read_file_header(&lcm)?;
-    let network = header.get("network").context("no network in .lcm header")?;
-    let first: u32 = header
-        .get("first")
-        .context("no first in .lcm header")?
-        .parse()?;
-    // 2. Entries from the records, tied to this exact file by its sha256.
-    let (offsets, headers) = reindex(&lcm)?;
-    let sha: [u8; 32] = Sha256::digest(&lcm).into();
-    // 3. Named like the input, in `out`.
+    // 1. Stream the data file: its own header names the network and range, its sha256 binds the rest.
+    let lcm = std::fs::File::open(lcm_path).with_context(|| format!("open {lcm_path}"))?;
+    let rebuilt = reindex(lcm)?;
+    // 2. Named like the input, in `out`.
     let stem = Path::new(lcm_path).file_stem().context("no file name")?;
     let base = Path::new(out).join(stem);
     std::fs::create_dir_all(out)?;
-    std::fs::write(
-        base.with_extension("idx"),
-        write_idx(network, first, &sha, Some(PACKER), &offsets),
-    )?;
-    std::fs::write(
-        base.with_extension("hdr"),
-        write_hdr(network, first, &sha, Some(PACKER), &headers),
-    )?;
+    for (ext, bytes) in rebuilt.files(Some(PACKER)) {
+        std::fs::write(base.with_extension(ext), bytes)?;
+    }
     Ok(())
 }
 
