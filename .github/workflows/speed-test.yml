@@ -1,21 +1,61 @@
-# Task 6: closes O8 (pack time on a standard runner) and gives an early answer to O1 (B2 vs lake).
+# Pack time for one chunk on a standard runner (O8), then the same ledgers read from B2 and from
+# the SDF lake (O1, early answer: B2 direct, not yet through the Worker). Results in the run summary.
 name: speed-test
 on:
   workflow_dispatch:
     inputs:
       chunk: { description: "Chunk to pack and read back", required: true, default: "4092" }
+      ledgers: { description: "Ledgers to read from each source", required: true, default: "2000" }
+      threads: { description: "Requests in flight per source", required: true, default: "16" }
 jobs:
   speed:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     env:
       AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
       AWS_REGION: ${{ secrets.B2_REGION }}
       AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+      BUCKET: ${{ secrets.B2_TEST_BUCKET }}
+      # Inputs reach the shell as env vars, never pasted into the script.
+      CHUNK: ${{ inputs.chunk }}
+      LEDGERS: ${{ inputs.ledgers }}
+      THREADS: ${{ inputs.threads }}
     steps:
+      - name: Check inputs and secrets
+        run: |
+          for v in CHUNK LEDGERS THREADS; do
+            [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "::error::$v must be a number"; exit 1; }
+          done
+          for v in AWS_ENDPOINT AWS_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY BUCKET; do
+            [ -n "${!v}" ] || { echo "::error::secret for $v is not set"; exit 1; }
+          done
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      # TODO(6.5): time the pack, then run the speed example; write both into $GITHUB_STEP_SUMMARY.
-      - run: time ./target/release/stellar-archive pack --chunk ${{ inputs.chunk }} --out s3://${{ secrets.B2_TEST_BUCKET }}
-      - run: cargo run --release --example speed -- --chunk ${{ inputs.chunk }} --threads 16
+      - run: cargo build --release --bin stellar-archive --example speed
+      - name: Pack the chunk to B2 (O8)
+        run: |
+          # GNU time gives peak memory; without it, still time the pack.
+          timer=(); [ -x /usr/bin/time ] && timer=(/usr/bin/time -v)
+          start=$(date +%s)
+          "${timer[@]}" ./target/release/stellar-archive pack --chunk "$CHUNK" --out "s3://$BUCKET" \
+            > chunk.json 2> time.txt || { cat time.txt; exit 1; }
+          secs=$(( $(date +%s) - start ))
+          size=$(jq '.files.lcm.size' chunk.json)
+          rss=$(awk -F': ' '/Maximum resident/ {print int($2 / 1024)}' time.txt)
+          {
+            echo "## Pack (O8)"
+            echo
+            echo "| Chunk | .lcm MB | Seconds | MB/s | Peak memory MB |"
+            echo "|---|---|---|---|---|"
+            echo "| $CHUNK | $(( size / 1000000 )) | $secs | $(( size / 1000000 / (secs > 0 ? secs : 1) )) | ${rss:-n/a} |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Read back from B2 and from the lake (O1)
+        run: |
+          {
+            echo "## Read (O1)"
+            echo
+            ./target/release/examples/speed --chunk "$CHUNK" --store "s3://$BUCKET" \
+              --threads "$THREADS" --ledgers "$LEDGERS"
+          } >> "$GITHUB_STEP_SUMMARY"
