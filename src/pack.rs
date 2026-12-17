@@ -6,11 +6,12 @@ use md5::Md5;
 use object_store::http::{HttpBuilder, HttpStore};
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart, path::Path};
 use sha2::{Digest, Sha256};
-use stellar_engine::{DataLake, PUBNET_URL, decode_batch, ledger_sequence};
+use stellar_engine::{DataLake, PUBNET_URL, decode_batch, ledger_sequence, network_id};
 use stellar_xdr::{LedgerCloseMeta, Limits, WriteXdr};
 
 use crate::PACKER;
 use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, FileInfo, Files, chunk_path, first_ledger};
+use crate::entries::{Entry, ledger_entries, write_work_file};
 use crate::error::{Error, Result};
 use crate::header::format_err;
 use crate::lcm::write_file_header;
@@ -30,11 +31,13 @@ pub struct PackOptions {
     /// Stop at this ledger instead of the chunk's last (tests; tail files later).
     pub last: Option<u32>,
 }
-/// One ledger as fetched and checked: its record, `.hdr` entry and `previousLedgerHash`.
+/// One ledger as fetched and checked: its record, `.hdr` entry, `previousLedgerHash` and index entries.
 struct Fetched {
     record: Bytes,
     entry: HeaderEntry,
     prev_hash: [u8; 32],
+    tx: Vec<Entry>,
+    accounts: Vec<Entry>,
 }
 
 /// What writing the `.lcm` produced.
@@ -43,6 +46,8 @@ struct Lcm {
     headers: Vec<HeaderEntry>,
     sha256: [u8; 32],
     size: u64,
+    tx: Vec<Entry>,
+    accounts: Vec<Entry>,
 }
 
 pub async fn pack_chunk(
@@ -81,17 +86,38 @@ pub async fn pack_chunk(
     store.put(&path("idx"), idx.into()).await?;
     store.put(&path("hdr"), hdr.into()).await?;
 
-    // 3. Every object has the size we wrote, then {id}.json last.
-    for (ext, size) in [
-        ("lcm", files.lcm.size),
-        ("idx", files.idx.size),
-        ("hdr", files.hdr.size),
+    // 3. The chunk's index entries as work files, outside the public tree, bound to the .lcm too.
+    let (mut tx, mut accounts) = (lcm.tx, lcm.accounts);
+    let txidx = write_work_file("tx-ledger", network, first, &lcm.sha256, PACKER, &mut tx);
+    let acctidx = write_work_file(
+        "account-ledger",
+        network,
+        first,
+        &lcm.sha256,
+        PACKER,
+        &mut accounts,
+    );
+    let (txidx_size, acctidx_size) = (txidx.len() as u64, acctidx.len() as u64);
+    store
+        .put(&work_path("txidx", opts.chunk), txidx.into())
+        .await?;
+    store
+        .put(&work_path("acctidx", opts.chunk), acctidx.into())
+        .await?;
+
+    // 4. Every object has the size we wrote, then {id}.json last.
+    for (object, size) in [
+        (path("lcm"), files.lcm.size),
+        (path("idx"), files.idx.size),
+        (path("hdr"), files.hdr.size),
+        (work_path("txidx", opts.chunk), txidx_size),
+        (work_path("acctidx", opts.chunk), acctidx_size),
     ] {
-        let stored = store.head(&path(ext)).await?.size;
+        let stored = store.head(&object).await?.size;
         if stored != size {
             return Err(format_err(
                 "store",
-                format!(".{ext} is {stored} bytes, wrote {size}"),
+                format!("{object} is {stored} bytes, wrote {size}"),
             ));
         }
     }
@@ -129,10 +155,13 @@ async fn write_lcm(
     // 2. Fetch in parallel; `buffered` hands results back in ledger order.
     let mut offsets = Vec::with_capacity((last - first + 1) as usize);
     let mut headers = Vec::with_capacity(offsets.capacity());
+    let (mut tx, mut accounts) = (Vec::new(), Vec::new());
     let mut prev = opts.prev_hash;
+    let net = network_id(network);
+    // shortcut: pubnet's lake URL; take it from PackOptions when another network is packed.
     let lake_http = HttpBuilder::new().with_url(PUBNET_URL).build()?;
     let mut fetches = stream::iter(first..=last)
-        .map(|ledger| fetch_one(lake, &lake_http, ledger))
+        .map(|ledger| fetch_one(lake, &lake_http, net, ledger))
         .buffered(opts.concurrency);
 
     for ledger in first..=last {
@@ -142,6 +171,8 @@ async fn write_lcm(
             record,
             entry,
             prev_hash,
+            tx: ledger_tx,
+            accounts: ledger_accounts,
         }) = fetched
         else {
             offsets.push(Offset {
@@ -166,6 +197,8 @@ async fn write_lcm(
             len: record.len() as u32,
         });
         headers.push(entry);
+        tx.extend(ledger_tx);
+        accounts.extend(ledger_accounts);
         sha.update(&record);
         size += record.len() as u64;
         upload.wait_for_capacity(UPLOADS).await?;
@@ -176,11 +209,18 @@ async fn write_lcm(
         headers,
         sha256: sha.finalize().into(),
         size,
+        tx,
+        accounts,
     })
 }
 
 /// Fetches one ledger, checks MD5 against the lake's ETag, then decodes and checks it off the async threads.
-async fn fetch_one(lake: &DataLake, lake_http: &HttpStore, ledger: u32) -> Result<Option<Fetched>> {
+async fn fetch_one(
+    lake: &DataLake,
+    lake_http: &HttpStore,
+    net: [u8; 32],
+    ledger: u32,
+) -> Result<Option<Fetched>> {
     // 1. Fetch; a 404 is fine only for ledgers 0 and 1. The engine gives the key, object_store the ETag.
     let got = match lake_http.get(&Path::from(lake.object_key(ledger))).await {
         Ok(got) => got,
@@ -194,7 +234,6 @@ async fn fetch_one(lake: &DataLake, lake_http: &HttpStore, ledger: u32) -> Resul
         .clone()
         .map(|e| e.trim_matches('"').to_string());
     let record = got.bytes().await?;
-
     // 2. The lake's ETag is the object's MD5: proves we got the bytes it stored.
     let md5 = hex(&Md5::digest(&record));
     if etag.as_deref() != Some(md5.as_str()) {
@@ -205,14 +244,14 @@ async fn fetch_one(lake: &DataLake, lake_http: &HttpStore, ledger: u32) -> Resul
         });
     }
     // 3. Decoding is CPU work: off the async threads, so many ledgers decode at once.
-    tokio::task::spawn_blocking(move || check_ledger(record, ledger))
+    tokio::task::spawn_blocking(move || check_ledger(record, net, ledger))
         .await
         .map_err(std::io::Error::other)?
         .map(Some)
 }
 
-/// One ledger, this sequence, and sha256 of its header = its hash.
-fn check_ledger(record: Bytes, ledger: u32) -> Result<Fetched> {
+/// One ledger, this sequence, and sha256 of its header = its hash; plus its index entries.
+fn check_ledger(record: Bytes, net: [u8; 32], ledger: u32) -> Result<Fetched> {
     // 1. Exactly one ledger, and the one we asked for.
     let batch = decode_batch(&record)?;
     let [meta] = batch.ledger_close_metas.as_slice() else {
@@ -239,12 +278,22 @@ fn check_ledger(record: Bytes, ledger: u32) -> Result<Fetched> {
             reason: "sha256(header) != hash",
         });
     }
-    // 3. Hand back the .hdr entry and previousLedgerHash; the caller checks the chain in order.
+    // 3. Index entries while the ledger is decoded: no second pass over the .lcm.
+    let (tx, accounts) = ledger_entries(meta, net)?;
+
+    // 4. Hand back the .hdr entry and previousLedgerHash; the caller checks the chain in order.
     Ok(Fetched {
         entry: header_entry(meta),
         prev_hash: history.header.previous_ledger_hash.0,
         record,
+        tx,
+        accounts,
     })
+}
+
+/// `work/txidx/004092.idx`: merged into the public indexes later, then deleted.
+fn work_path(index: &str, chunk: u32) -> Path {
+    Path::from(format!("work/{index}/{chunk:06}.idx"))
 }
 
 fn file_info(bytes: &[u8]) -> FileInfo {
