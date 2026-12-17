@@ -1,10 +1,11 @@
-//! Task 2 acceptance, live (hits the SDF lake). Run: `cargo test --test pack_live -- --ignored`.
+//! Live (hits the SDF lake). Run: `cargo test --test pack_live -- --ignored`.
 
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use stellar_archive::{
-    ChunkInfo, Error, PackOptions, hex, open_store, pack_chunk, read_hdr, read_idx,
+    ChunkInfo, Error, PACKER, PackOptions, hex, open_store, pack_chunk, read_hdr, read_idx,
+    reindex, write_hdr, write_idx,
 };
 use stellar_engine::{DataLake, PUBNET_PASSPHRASE, PUBNET_URL};
 
@@ -97,6 +98,27 @@ async fn json_matches_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The packed `.lcm` alone rebuilds the `.idx` and `.hdr` pack wrote, byte for byte.
+#[tokio::test]
+#[ignore = "live: SDF lake"]
+async fn reindex_matches_pack() {
+    let dir = temp_dir("reindex");
+    pack(&dir, 0, LAST).await.unwrap();
+    let lcm = read(&dir, "lcm");
+    let sha: [u8; 32] = Sha256::digest(&lcm).into();
+    let (offsets, headers) = reindex(&lcm).unwrap();
+    let net = PUBNET_PASSPHRASE;
+    assert_eq!(
+        write_idx(net, 0, &sha, Some(PACKER), &offsets),
+        read(&dir, "idx")
+    );
+    assert_eq!(
+        write_hdr(net, 0, &sha, Some(PACKER), &headers),
+        read(&dir, "hdr")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 #[ignore = "live: SDF lake"]
 async fn missing_ledger_writes_nothing() {
@@ -124,13 +146,4 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
             }
         })
         .collect()
-}
-
-/// TODO(4.6): work files of chunk 0: sorted, no duplicates, every tx hash and (address, ledger) present.
-///            200 recent ledgers (e.g. from 65473800): ~346–415 tx keys and ~450–470 account
-///            entries per ledger (the prototype runs in docs/format.md).
-#[tokio::test]
-#[ignore = "live: SDF lake"]
-async fn work_files_match_prototype_counts() {
-    todo!("4.6")
 }

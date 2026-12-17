@@ -1,9 +1,9 @@
-//! Task 1 acceptance, offline. The golden files are made by `fixtures/make_golden.py`, an independent
+//! Offline. The golden files are made by `fixtures/make_golden.py`, an independent
 //! implementation of the spec; the Rust writers must match it byte for byte.
 
 use sha2::{Digest, Sha256};
 use stellar_archive::{
-    HeaderEntry, Offset, frame_len, header_entry, read_file_header, read_hdr, read_idx, reindex,
+    HeaderEntry, Offset, frame_len, header_entry, read_file_header, read_hdr, read_idx,
     write_file_header, write_hdr, write_idx,
 };
 use stellar_engine::{PUBNET_PASSPHRASE, decode_batch, ledger_sequence};
@@ -112,16 +112,4 @@ fn rejects_bad_files() {
     );
     assert!(read_hdr(HDR, net, FIRST, Some(&sha)).is_ok());
     assert!(read_file_header(&LCM[1..]).is_err(), "lcm magic");
-}
-
-#[test]
-#[ignore = "task 3: reindex"]
-fn golden_lcm_is_self_describing() {
-    let (header, _) = read_file_header(LCM).unwrap();
-    assert_eq!(header.get("network"), Some(PUBNET_PASSPHRASE));
-    let (offsets, _) = reindex(LCM).unwrap();
-    assert_eq!(
-        offsets,
-        read_idx(IDX, PUBNET_PASSPHRASE, FIRST, None).unwrap()
-    );
 }
