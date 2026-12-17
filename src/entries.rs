@@ -1,5 +1,19 @@
+//! Tx and account index entries, and the per-chunk work files (docs/format.md, "Lookup indexes").
+//!
+//! Entry: key u64 LE, ledger u32 LE (12 bytes). Sorted by (key, ledger), no duplicates.
+//! Work file: shared header in spec order (kind = tx-ledger | account-ledger, network, extract = 1,
+//! level = work, generation = 0, shard = 0, shard_bits = 0, count, block = 1024, first, data_sha256, packer),
+//! then the fence table (first entry of each 1,024-entry block), then the entries.
+//! Paths: `work/txidx/{chunk:06}.idx`, `work/acctidx/{chunk:06}.idx` (outside `{network}/v1/`).
+
 use sha2::{Digest, Sha256};
-use stellar_xdr::LedgerCloseMeta;
+use stellar_engine::{ledger_sequence, match_envelopes};
+use stellar_xdr::{
+    AccountId, Claimant, ContractEvent, ContractEventBody, FeeBumpTransactionInnerTx, HostFunction,
+    LedgerCloseMeta, LedgerKey, MuxedAccount, Operation, OperationBody, PublicKey,
+    RevokeSponsorshipOp, ScAddress, ScVal, TransactionEnvelope, TransactionMeta,
+    TransactionResultPair, TransactionResultResult,
+};
 
 use crate::error::Result;
 use crate::header::{Header, format_err};
@@ -27,20 +41,186 @@ pub fn account_key(address: &str) -> u64 {
     tx_key(&Sha256::digest(address).into())
 }
 
-/// One ledger's (tx entries, account entries), per docs/format.md "What goes in" (extract = 1). The spec wins over the engine.
-/// TODO(4.3): tx: every TransactionResultPair.transaction_hash (failed ones too), plus for fee-bumps the
-///            inner hash (InnerTransactionResultPair.transaction_hash in TxFeeBumpInnerSuccess/Failed).
-/// TODO(4.4): account: `stellar_engine::addresses(meta, &rows, network_id)` with `rows` from
-///            `Rows::default()` + `rows.add(meta, network_id)`; muxed M… already gives its G… too.
-///            Dedupe per ledger (one entry per address).
-/// TODO(4.7): rule 7 (op target accounts) and TODO(4.8): muxed ScAddress in event topics: not in
-///            `addresses()`; add them here on top of it.
+/// One ledger's (tx entries, account entries), per docs/format.md "What goes in" (`extract = 1`).
+/// Each list sorted, one entry per hash / address.
 pub fn ledger_entries(
     meta: &LedgerCloseMeta,
     network_id: [u8; 32],
 ) -> Result<(Vec<Entry>, Vec<Entry>)> {
-    let _ = (meta, network_id);
-    todo!("4.3, 4.4")
+    let ledger = ledger_sequence(meta);
+    let txs = tx_processing(meta);
+
+    // 1. Tx index: every result hash, failed ones too; a fee-bump adds its inner hash.
+    let mut hashes = Vec::with_capacity(txs.len());
+    for (pair, _) in &txs {
+        hashes.push(pair.transaction_hash.0);
+        if let TransactionResultResult::TxFeeBumpInnerSuccess(inner)
+        | TransactionResultResult::TxFeeBumpInnerFailed(inner) = &pair.result.result
+        {
+            hashes.push(inner.transaction_hash.0);
+        }
+    }
+
+    // 2. Account index: rules 1-5 and 7 from each envelope, rule 6 from its events.
+    let mut addresses = Vec::new();
+    for (envelope, (_, tx_meta)) in match_envelopes(meta, network_id)?.into_iter().zip(&txs) {
+        envelope_addresses(envelope, &mut addresses);
+        event_addresses(tx_meta, &mut addresses);
+    }
+
+    // 3. Keys, sorted, one entry each.
+    let mut tx: Vec<Entry> = hashes
+        .iter()
+        .map(|h| Entry {
+            key: tx_key(h),
+            ledger,
+        })
+        .collect();
+    let mut accounts: Vec<Entry> = addresses
+        .iter()
+        .map(|a| Entry {
+            key: account_key(a),
+            ledger,
+        })
+        .collect();
+    for list in [&mut tx, &mut accounts] {
+        list.sort_unstable();
+        list.dedup();
+    }
+    Ok((tx, accounts))
+}
+
+/// Each transaction's result and meta, in apply order (the order `match_envelopes` follows).
+fn tx_processing(meta: &LedgerCloseMeta) -> Vec<(&TransactionResultPair, &TransactionMeta)> {
+    match meta {
+        LedgerCloseMeta::V0(m) => m
+            .tx_processing
+            .iter()
+            .map(|t| (&t.result, &t.tx_apply_processing))
+            .collect(),
+        LedgerCloseMeta::V1(m) => m
+            .tx_processing
+            .iter()
+            .map(|t| (&t.result, &t.tx_apply_processing))
+            .collect(),
+        LedgerCloseMeta::V2(m) => m
+            .tx_processing
+            .iter()
+            .map(|t| (&t.result, &t.tx_apply_processing))
+            .collect(),
+    }
+}
+
+/// Rules 1-5 and 7.
+fn envelope_addresses(envelope: &TransactionEnvelope, out: &mut Vec<String>) {
+    // 1. Rules 1-2: the tx source (a fee-bump's inner one) and a fee-bump's fee source.
+    let (source, fee_source, ops): (MuxedAccount, Option<&MuxedAccount>, &[Operation]) =
+        match envelope {
+            TransactionEnvelope::TxV0(e) => (
+                MuxedAccount::Ed25519(e.tx.source_account_ed25519.clone()),
+                None,
+                &e.tx.operations,
+            ),
+            TransactionEnvelope::Tx(e) => (e.tx.source_account.clone(), None, &e.tx.operations),
+            TransactionEnvelope::TxFeeBump(e) => {
+                let FeeBumpTransactionInnerTx::Tx(inner) = &e.tx.inner_tx;
+                (
+                    inner.tx.source_account.clone(),
+                    Some(&e.tx.fee_source),
+                    &inner.tx.operations,
+                )
+            }
+        };
+    muxed(&source, out);
+    fee_source.into_iter().for_each(|f| muxed(f, out));
+
+    // 2. Rule 3: each op's source, or the tx source when it has none; then what the op names.
+    for op in ops {
+        muxed(op.source_account.as_ref().unwrap_or(&source), out);
+        op_addresses(&op.body, out);
+    }
+}
+
+/// Rules 4, 5 and 7: accounts and contracts an operation names.
+fn op_addresses(body: &OperationBody, out: &mut Vec<String>) {
+    match body {
+        // Rule 4: destinations.
+        OperationBody::Payment(p) => muxed(&p.destination, out),
+        OperationBody::PathPaymentStrictReceive(p) => muxed(&p.destination, out),
+        OperationBody::PathPaymentStrictSend(p) => muxed(&p.destination, out),
+        OperationBody::AccountMerge(to) => muxed(to, out),
+        OperationBody::CreateAccount(c) => out.push(c.destination.to_string()),
+        OperationBody::CreateClaimableBalance(c) => out.extend(
+            c.claimants
+                .iter()
+                .map(|Claimant::ClaimantTypeV0(v)| v.destination.to_string()),
+        ),
+        // Rule 5: the contract an InvokeContract calls.
+        OperationBody::InvokeHostFunction(f) => {
+            if let HostFunction::InvokeContract(args) = &f.host_function {
+                out.push(args.contract_address.to_string());
+            }
+        }
+        // Rule 7: the account an operation acts on.
+        OperationBody::AllowTrust(o) => out.push(o.trustor.to_string()),
+        OperationBody::SetTrustLineFlags(o) => out.push(o.trustor.to_string()),
+        OperationBody::Clawback(o) => muxed(&o.from, out),
+        OperationBody::BeginSponsoringFutureReserves(o) => out.push(o.sponsored_id.to_string()),
+        OperationBody::RevokeSponsorship(RevokeSponsorshipOp::Signer(s)) => {
+            out.push(s.account_id.to_string())
+        }
+        OperationBody::RevokeSponsorship(RevokeSponsorshipOp::LedgerEntry(key)) => match key {
+            LedgerKey::Account(k) => out.push(k.account_id.to_string()),
+            LedgerKey::Trustline(k) => out.push(k.account_id.to_string()),
+            LedgerKey::Offer(k) => out.push(k.seller_id.to_string()),
+            LedgerKey::Data(k) => out.push(k.account_id.to_string()),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Rule 6: event topics that are addresses, in the tx's non-diagnostic contract events.
+fn event_addresses(meta: &TransactionMeta, out: &mut Vec<String>) {
+    let events: Vec<&ContractEvent> = match meta {
+        TransactionMeta::V3(m) => m
+            .soroban_meta
+            .iter()
+            .flat_map(|s| s.events.iter())
+            .collect(),
+        TransactionMeta::V4(m) => m
+            .operations
+            .iter()
+            .flat_map(|op| op.events.iter())
+            .chain(m.events.iter().map(|e| &e.event))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for event in events {
+        let ContractEventBody::V0(body) = &event.body;
+        for topic in body.topics.iter() {
+            match topic {
+                ScVal::Address(a @ (ScAddress::Account(_) | ScAddress::Contract(_))) => {
+                    out.push(a.to_string())
+                }
+                ScVal::Address(a @ ScAddress::MuxedAccount(m)) => {
+                    out.push(a.to_string());
+                    out.push(
+                        AccountId(PublicKey::PublicKeyTypeEd25519(m.ed25519.clone())).to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A muxed account counts under its `M…` and its base `G…`; a plain one under its `G…`.
+fn muxed(account: &MuxedAccount, out: &mut Vec<String>) {
+    if let MuxedAccount::MuxedEd25519(_) = account {
+        out.push(account.to_string());
+    }
+    out.push(account.clone().account_id().to_string());
 }
 
 /// Sorts and dedups `entries`, then writes header, fence table and entries.
