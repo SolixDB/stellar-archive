@@ -23,8 +23,16 @@ pub enum Error {
     #[error("ledger {ledger}: hash chain broken ({reason})")]
     HashChain { ledger: u32, reason: &'static str },
 
-    #[error(transparent)]
-    Engine(#[from] stellar_engine::Error),
+    /// The lake's `.config.json` is missing fields or describes a lake the archive can't copy.
+    #[error("data lake: {0}")]
+    Lake(String),
+
+    #[error("zstd decode failed")]
+    Decompress(#[source] std::io::Error),
+
+    /// A result whose envelope isn't in the tx set: a broken ledger or the wrong network id.
+    #[error("ledger {ledger}: no envelope for tx {hash}")]
+    MissingEnvelope { ledger: u32, hash: String },
 
     #[error(transparent)]
     Store(#[from] object_store::Error),

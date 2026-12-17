@@ -12,6 +12,7 @@ Status: v1, frozen 2026-12-17. Layouts and `extract = 1` change only as [Version
 pubnet/v1/
 ├── manifest.json                         what exists now (the only file that changes; cached 60 s)
 ├── chunks/{id}.lcm .idx .hdr .json       16,000 ledgers per chunk (~22 h, ~2.9 GB), never change
+│   chunks/{id}.txidx .acctidx            the chunk's own lookup entries, never change
 ├── tail/{first}-{last}.lcm .idx .hdr     newest ledgers, one file per hour, until the chunk is sealed
 ├── txidx/{base|recent|tail}/g{n}/…       transaction hash → ledger
 └── acctidx/{base|recent|tail}/g{n}/…     account → ledgers
@@ -70,16 +71,18 @@ entry        = ledger - first ledger      (0..15999)
 - Size today: ~22 h, ~2.9 GB. Early chunks (2015–2017) are a few MB.
 - **Missing ledgers:** only 0 and 1 may be absent. A chunk with any other ledger missing must not be written: a silent gap would also break the hash chain.
 
-Each chunk is four objects:
+Each chunk is six objects:
 
 ```
-{network}/v1/chunks/{id:06}.lcm   ledgers
-{network}/v1/chunks/{id:06}.idx   where each ledger sits in the .lcm   (needed for every read)
-{network}/v1/chunks/{id:06}.hdr   each ledger's hash and close time    (verification, time and hash lookups)
-{network}/v1/chunks/{id:06}.json  sizes, sha256, boundary hashes     (see Manifest)
+{network}/v1/chunks/{id:06}.lcm      ledgers
+{network}/v1/chunks/{id:06}.idx      where each ledger sits in the .lcm   (needed for every read)
+{network}/v1/chunks/{id:06}.hdr      each ledger's hash and close time    (verification, time and hash lookups)
+{network}/v1/chunks/{id:06}.txidx    the chunk's tx index entries         (see Lookup indexes)
+{network}/v1/chunks/{id:06}.acctidx  the chunk's account index entries    (see Lookup indexes)
+{network}/v1/chunks/{id:06}.json     sizes, sha256, boundary hashes     (see Manifest)
 ```
 
-`v1` is the format's major version; a breaking change gets a new prefix and old files stay readable. All four are written once and never change.
+`v1` is the format's major version; a breaking change gets a new prefix and old files stay readable. All six are written once and never change.
 
 ## `.lcm`: the ledgers
 
@@ -141,7 +144,7 @@ Keys per kind, written in this order (so the same input gives the same bytes); `
 | `ledgers` | `.lcm` | `kind`, `network`, `first`, `count`, `codec` |
 | `ledger-offsets` | `.idx` | `kind`, `network`, `first`, `count`, `data_sha256` |
 | `ledger-headers` | `.hdr` | `kind`, `network`, `first`, `count`, `data_sha256` |
-| `tx-ledger`, `account-ledger` | lookup index shards | `kind`, `network`, `extract`, `level`, `generation`, `shard`, `shard_bits`, `count`, `block` (work files add `first`, `data_sha256`) |
+| `tx-ledger`, `account-ledger` | lookup index shards | `kind`, `network`, `extract`, `level`, `generation`, `shard`, `shard_bits`, `count`, `block` (chunk index files add `first`, `data_sha256`) |
 
 A reader rejects a file whose magic, header version, `kind`, `network` or `codec` it doesn't expect, whose `first` (or `shard`) isn't what it asked for, whose `data_sha256` doesn't match the data it is used with, or whose size doesn't match its `count`. Readers don't depend on key order, and ignore unknown keys, so adding a key never breaks them.
 
@@ -257,9 +260,9 @@ For each level, in parallel:
 
 ### Updating
 
-- The packer writes each chunk's tx and account entries, sorted, as work files in the same shard file format (`level` = `work`, `shard_bits` = 0, plus `first` and `data_sha256` of the chunk, one file per index): `work/{txidx|acctidx}/{chunk:06}.idx`, outside the public tree, deleted after they're merged.
-- **Sealing a chunk:** merge its entries into `recent` (one linear pass per shard) and rebuild `tail` without it.
-- **Monthly:** merge `recent` into `base` (one linear pass per shard, shards in parallel across runners); `recent` starts empty.
+- **Chunk index files are the source; the levels are built from them.** The packer writes each chunk's tx and account entries, sorted, in the same shard file format (`level` = `chunk`, `generation` = 0, `shard` = 0, `shard_bits` = 0, plus `first` and `data_sha256` of the chunk): `chunks/{id:06}.txidx` and `chunks/{id:06}.acctidx`. Like Old Faithful's per-epoch indexes, they are written once and kept: any level can be rebuilt by merging them, without decoding a `.lcm`, and a reader that has the files locally can look up one chunk at a time without the levels. Both can always be rebuilt from the `.lcm` alone.
+- **Sealing a chunk:** merge its `.txidx` / `.acctidx` into `recent` (one linear pass per shard) and rebuild `tail` without it.
+- **Monthly:** merge `recent` into `base` (one linear pass per shard, shards in parallel across runners); `recent` starts empty. A lost or damaged level, or a new `shard_bits`, is rebuilt the same way from the chunk index files.
 - **Hourly:** rebuild `tail` from the tail files' entries.
 - Merging is not the bottleneck (556M entries/s on one core); moving the files is.
 
@@ -302,8 +305,8 @@ One command writes every file: `stellar-archive pack`. It does in one pass what 
 1. Fetch the chunk's ledgers from the lake, in parallel, in order. Check each object's MD5 against its ETag.
 2. Decode each ledger's header: sha256 of the header = its hash; its `previousLedgerHash` = the previous ledger's hash (for the first ledger, the last entry of chunk N−1's `.hdr`, when that chunk exists).
 3. Write the file header, then stream the records straight into a B2 multipart upload of `.lcm` in fixed 64 MiB parts (the largest possible chunk, 7.6 GB, is ~120 parts; the limit is 10,000), computing its sha256 on the way. No local disk.
-4. Build `.idx`, `.hdr` and the chunk's index pieces (its tx and account entries, sorted) in memory, in the same pass (no second read of the `.lcm`).
-5. Upload `.idx` and `.hdr`; write the index pieces under `work/` (outside the public tree, deleted after they're merged); check every object's size with `HEAD`.
+4. Build `.idx`, `.hdr`, `.txidx` and `.acctidx` (the chunk's tx and account entries, sorted) in memory, in the same pass (no second read of the `.lcm`).
+5. Upload `.idx`, `.hdr`, `.txidx` and `.acctidx`; check every object's size with `HEAD`.
 6. Return the files' sizes and sha256 for the manifest. `pack` never writes the manifest itself.
 
 - **Deterministic:** the same chunk always gives the same bytes (`fixtures/archive` tests this).
@@ -333,7 +336,7 @@ When the manifest's latest ledger reaches a chunk's last ledger, the chunk is se
 
 ### Order of writes
 
-Data objects (`.lcm`) → small objects (`.idx`, `.hdr`) → index generations → size checks → **manifest last**. A reader that follows the manifest never sees a half-written chunk or tail file. The manifest's latest ledger is also the restart point: a failed or late run is simply run again.
+Data objects (`.lcm`) → small objects (`.idx`, `.hdr`, `.txidx`, `.acctidx`) → index generations → size checks → **manifest last**. A reader that follows the manifest never sees a half-written chunk or tail file. The manifest's latest ledger is also the restart point: a failed or late run is simply run again.
 
 ### Workflows (GitHub Actions, in `stellar-archive`)
 
@@ -403,7 +406,9 @@ Two kinds of JSON file: one small manifest that changes, and one small file per 
   "files": {
     "lcm": { "size": 2863000000, "sha256": "…" },
     "idx": { "size": 192150, "sha256": "…" },
-    "hdr": { "size": 640130, "sha256": "…" }
+    "hdr": { "size": 640130, "sha256": "…" },
+    "txidx": { "size": 77063914, "sha256": "…" },
+    "acctidx": { "size": 94213311, "sha256": "…" }
   },
   "packer": "stellar-archive 0.1.0",
   "packed_at": "2026-12-16T17:00:00Z"
@@ -464,7 +469,7 @@ Every claim this design rests on, tested on real data on 2026-12-16.
 - **Separate small files** (`.idx`, `.hdr`) instead of footers in the `.lcm`: each reader fetches only what it needs, small files cache well, and the `.lcm` stays a plain zstd stream.
 - **Self-describing headers** (Old Faithful's `indexmeta`): every file says what it is, which network and which range, so mirrors, local copies and mixed tools can't confuse files.
 - **Data frozen, derived files replaceable** (Old Faithful's lesson): writing terabytes again is the one thing we must never need. Every index can be rebuilt from `.lcm` and replaced next to the old one.
-- **Sorted, sharded indexes** instead of Old Faithful's per-epoch `sig-to-cid` / `gsfa` + epoch-by-epoch search: one read per level instead of one per chunk, for transactions and for quiet accounts alike. Instead of its compactindex (perfect hashing, ~7 B/entry): our 12 B entries cost a little more storage but merge in one linear pass, where a compactindex must be rebuilt from scratch.
+- **Sorted, sharded indexes** instead of Old Faithful's per-epoch `sig-to-cid` / `gsfa` + epoch-by-epoch search: one read per level instead of one per chunk, for transactions and for quiet accounts alike. The per-chunk entries are kept too (`.txidx`, `.acctidx`), as Old Faithful keeps its per-epoch indexes: the levels are a cache built from them, not the only copy. Instead of its compactindex (perfect hashing, ~7 B/entry): our 12 B entries cost a little more storage but merge in one linear pass, where a compactindex must be rebuilt from scratch.
 - **Three levels** (`base` monthly, `recent` daily, `tail` hourly) instead of one: same lookups (all levels in parallel), same space, but the daily rewrite is ~5–7 GB instead of ~374 GB at full history.
 - **One format for both indexes:** the tx and account indexes share entries, shards, fences and merge code.
 - **Chunk id from arithmetic** instead of a list of chunks: readers need the manifest only to learn how far the archive goes.

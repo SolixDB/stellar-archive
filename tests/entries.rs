@@ -1,7 +1,7 @@
 //! Offline: index keys and the work file layout.
 
+use stellar_archive::PUBNET_PASSPHRASE;
 use stellar_archive::{Entry, Header, account_key, read_work_file, tx_key, write_work_file};
-use stellar_engine::PUBNET_PASSPHRASE;
 
 const NET: &str = PUBNET_PASSPHRASE;
 const FIRST: u32 = 65_472_000;

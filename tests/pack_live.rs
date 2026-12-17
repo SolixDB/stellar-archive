@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use stellar_archive::{
-    ChunkInfo, Error, PACKER, PackOptions, hex, ledger_entries, open_store, pack_chunk, read_hdr,
-    read_idx, read_work_file, reindex, write_hdr, write_idx, write_work_file,
+    ChunkInfo, Error, Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, decode_batch, hex,
+    ledger_entries, network_id, open_store, pack_chunk, read_hdr, read_idx, read_work_file,
+    reindex, write_hdr, write_idx, write_work_file,
 };
-use stellar_engine::{DataLake, PUBNET_PASSPHRASE, PUBNET_URL, decode_batch, network_id};
 
 const LAST: u32 = 499;
 
@@ -28,9 +28,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 async fn pack(dir: &Path, chunk: u32, last: u32) -> Result<ChunkInfo, Error> {
-    let lake = DataLake::connect(PUBNET_URL, PUBNET_PASSPHRASE)
-        .await
-        .unwrap();
+    let lake = Lake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await.unwrap();
     let store = open_store(dir.to_str().unwrap()).unwrap();
     pack_chunk(&lake, store.as_ref(), &opts(chunk, last)).await
 }
@@ -62,15 +60,13 @@ async fn short_range_packs_deterministically() {
         (offsets.len(), headers.len()),
         (LAST as usize + 1, LAST as usize + 1)
     );
-    let lake = DataLake::connect(PUBNET_URL, PUBNET_PASSPHRASE)
-        .await
-        .unwrap();
+    let lake = Lake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await.unwrap();
     for ledger in [2, 3, 250, LAST] {
         let o = offsets[ledger as usize];
         let record = &lcm[o.offset as usize..][..o.len as usize];
         assert_eq!(
             record,
-            &lake.fetch_compressed(ledger).await.unwrap()[..],
+            &lake.fetch(ledger).await.unwrap().unwrap()[..],
             "ledger {ledger}"
         );
     }

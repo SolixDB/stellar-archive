@@ -9,6 +9,7 @@ use stellar_xdr::LedgerCloseMeta;
 
 use crate::error::Result;
 use crate::header::{Header, format_err};
+use crate::xdr::history_entry;
 
 pub const IDX_ENTRY: usize = 12;
 pub const HDR_ENTRY: usize = 40;
@@ -138,11 +139,7 @@ pub fn read_hdr(
 
 /// The ledger's hash and close time, straight from its header.
 pub fn header_entry(meta: &LedgerCloseMeta) -> HeaderEntry {
-    let entry = match meta {
-        LedgerCloseMeta::V0(m) => &m.ledger_header,
-        LedgerCloseMeta::V1(m) => &m.ledger_header,
-        LedgerCloseMeta::V2(m) => &m.ledger_header,
-    };
+    let entry = history_entry(meta);
     HeaderEntry {
         hash: entry.hash.0,
         close_time: entry.header.scp_value.close_time.0,

@@ -16,8 +16,6 @@ object_store = { version = "0.14.3", features = ["aws", "http"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
-# shortcut: path dep needs ../stellar-engine side by side; switch to a git dep before CI runs it (task 6)
-stellar-engine = { package = "solixdb-stellar-engine", path = "../stellar-engine" }
 stellar-xdr = "30"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }

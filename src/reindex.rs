@@ -2,13 +2,13 @@
 //! Proves the data file is self-sufficient: index formats can change later (new kind/version, new
 //! files next to the old) without ever touching `.lcm`.
 
-use stellar_engine::{decode_batch, ledger_sequence};
-
 use crate::error::{Error, Result};
 use crate::header::{Header, format_err};
 use crate::lcm::{frame_len, read_file_header};
 use crate::ledgers::{HeaderEntry, Offset, header_entry};
+use crate::xdr::{decode_batch, ledger_sequence};
 
+// TODO(8.4): also rebuild `.txidx` / `.acctidx` (network id from the `.lcm` header); main writes them.
 /// The entries `pack` writes: one per ledger from `first`; only ledgers 0 and 1 may be missing.
 pub fn reindex(lcm: &[u8]) -> Result<(Vec<Offset>, Vec<HeaderEntry>)> {
     // 1. File header: which ledgers the file claims, and where records start.

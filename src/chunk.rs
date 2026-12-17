@@ -35,6 +35,7 @@ pub struct ChunkInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Files {
+    // TODO(8.2): add `txidx` and `acctidx` after `hdr` (spec `{id}.json`).
     pub lcm: FileInfo,
     pub idx: FileInfo,
     pub hdr: FileInfo,

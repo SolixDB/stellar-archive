@@ -2,9 +2,9 @@ use anyhow::Context;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use stellar_archive::{
-    PACKER, PackOptions, open_store, pack_chunk, read_file_header, reindex, write_hdr, write_idx,
+    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, open_store, pack_chunk,
+    read_file_header, reindex, write_hdr, write_idx,
 };
-use stellar_engine::{DataLake, PUBNET_PASSPHRASE, PUBNET_URL};
 
 const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR";
 
@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(2);
     };
     // 2. Lake in, folder out, pack.
-    let lake = DataLake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await?;
+    let lake = Lake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await?;
     let store = open_store(&out)?;
     let info = pack_chunk(&lake, store.as_ref(), &opts).await?;
     // 3. The chunk's .json on stdout, for whoever runs us next.

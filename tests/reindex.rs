@@ -1,11 +1,11 @@
 //! Offline: the `.lcm` alone rebuilds `.idx` and `.hdr`, byte for byte.
 
 use sha2::{Digest, Sha256};
+use stellar_archive::PUBNET_PASSPHRASE;
 use stellar_archive::{
     frame_len, read_file_header, read_hdr, read_idx, reindex, write_file_header, write_hdr,
     write_idx,
 };
-use stellar_engine::PUBNET_PASSPHRASE;
 
 const LCM: &[u8] = include_bytes!("../fixtures/ledgers-0-4.lcm");
 const IDX: &[u8] = include_bytes!("../fixtures/ledgers-0-4.idx");

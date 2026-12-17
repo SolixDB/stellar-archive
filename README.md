@@ -33,7 +33,7 @@ A recent chunk is ~2.9 GB and ~16 M index entries; packing one needs ~450 MB of 
 
 ## Build
 
-Rust 2024 edition. The packer currently builds against [`stellar-engine`](https://github.com/SolixDB/stellar-engine), checked out next to this repo as `../stellar-engine`.
+Rust 2024 edition. The repo builds on its own: no other SolixDB repo is needed.
 
 ## Tests
 

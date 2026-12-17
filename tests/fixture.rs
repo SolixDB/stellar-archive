@@ -6,7 +6,7 @@ use stellar_archive::{
     HeaderEntry, Offset, frame_len, header_entry, read_file_header, read_hdr, read_idx,
     write_file_header, write_hdr, write_idx,
 };
-use stellar_engine::{PUBNET_PASSPHRASE, decode_batch, ledger_sequence};
+use stellar_archive::{PUBNET_PASSPHRASE, decode_batch, ledger_sequence};
 
 const LCM: &[u8] = include_bytes!("../fixtures/ledgers-0-4.lcm");
 const IDX: &[u8] = include_bytes!("../fixtures/ledgers-0-4.idx");

@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use object_store::aws::AmazonS3Builder;
 use object_store::multipart::MultipartStore;
 use object_store::{ObjectStoreExt, path::Path};
-use stellar_archive::{ChunkInfo, PackOptions, open_store, pack_chunk, read_idx};
-use stellar_engine::{DataLake, PUBNET_PASSPHRASE, PUBNET_URL};
+use stellar_archive::{
+    ChunkInfo, Lake, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, open_store, pack_chunk, read_idx,
+};
 
 const CHUNK: u32 = 4092;
 const FIRST: u32 = CHUNK * 16_000;
@@ -21,9 +22,7 @@ fn bucket() -> String {
 }
 
 async fn pack(out: &str) -> ChunkInfo {
-    let lake = DataLake::connect(PUBNET_URL, PUBNET_PASSPHRASE)
-        .await
-        .unwrap();
+    let lake = Lake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await.unwrap();
     let store = open_store(out).unwrap();
     let opts = PackOptions {
         chunk: CHUNK,

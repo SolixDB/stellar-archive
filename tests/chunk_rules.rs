@@ -5,8 +5,10 @@
 use std::collections::{BTreeMap, HashSet};
 
 use sha2::{Digest, Sha256};
-use stellar_archive::{Entry, account_key, read_idx, read_work_file, tx_key};
-use stellar_engine::{PUBNET_PASSPHRASE, decode_batch, match_envelopes, network_id};
+use stellar_archive::{
+    Entry, PUBNET_PASSPHRASE, account_key, decode_batch, match_envelopes, network_id, read_idx,
+    read_work_file, tx_key,
+};
 use stellar_xdr::{
     AccountId, ContractEventBody, FeeBumpTransactionInnerTx, LedgerCloseMeta, LedgerKey,
     MuxedAccount, OperationBody, PublicKey, RevokeSponsorshipOp, ScAddress, ScVal,
@@ -61,14 +63,17 @@ fn expected(meta: &LedgerCloseMeta) -> Expected {
             .collect(),
     };
 
-    // 1. Fee-bumps: outer and inner hash.
+    // 1. Every result hash, failed ones too; a fee-bump also its inner hash.
     for (pair, _) in &processing {
-        if let TransactionResultResult::TxFeeBumpInnerSuccess(inner)
+        let rule = if let TransactionResultResult::TxFeeBumpInnerSuccess(inner)
         | TransactionResultResult::TxFeeBumpInnerFailed(inner) = &pair.result.result
         {
-            want.tx.push((pair.transaction_hash.0, "fee-bump outer"));
             want.tx.push((inner.transaction_hash.0, "fee-bump inner"));
-        }
+            "fee-bump outer"
+        } else {
+            "tx result"
+        };
+        want.tx.push((pair.transaction_hash.0, rule));
     }
 
     // 2. Envelopes: muxed accounts anywhere, and every rule 7 target.

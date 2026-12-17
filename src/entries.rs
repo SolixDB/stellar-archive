@@ -7,7 +7,6 @@
 //! Paths: `work/txidx/{chunk:06}.idx`, `work/acctidx/{chunk:06}.idx` (outside `{network}/v1/`).
 
 use sha2::{Digest, Sha256};
-use stellar_engine::{ledger_sequence, match_envelopes};
 use stellar_xdr::{
     AccountId, Claimant, ContractEvent, ContractEventBody, FeeBumpTransactionInnerTx, HostFunction,
     LedgerCloseMeta, LedgerKey, MuxedAccount, Operation, OperationBody, PublicKey,
@@ -18,6 +17,7 @@ use stellar_xdr::{
 use crate::error::Result;
 use crate::header::{Header, format_err};
 use crate::ledgers::hex;
+use crate::xdr::{ledger_sequence, match_envelopes};
 
 pub const ENTRY: usize = 12;
 pub const BLOCK: usize = 1024;
@@ -243,6 +243,7 @@ pub fn write_work_file(
         ("kind", kind),
         ("network", network),
         ("extract", EXTRACT),
+        // TODO(8.1): `level` = `chunk`; rename to write_chunk_index / read_chunk_index.
         ("level", "work"),
         ("generation", "0"),
         ("shard", "0"),

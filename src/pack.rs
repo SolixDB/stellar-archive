@@ -2,20 +2,19 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use md5::Md5;
-use object_store::http::{HttpBuilder, HttpStore};
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart, path::Path};
 use sha2::{Digest, Sha256};
-use stellar_engine::{DataLake, PUBNET_URL, decode_batch, ledger_sequence, network_id};
-use stellar_xdr::{LedgerCloseMeta, Limits, WriteXdr};
+use stellar_xdr::{Limits, WriteXdr};
 
 use crate::PACKER;
 use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, FileInfo, Files, chunk_path, first_ledger};
 use crate::entries::{Entry, ledger_entries, write_work_file};
 use crate::error::{Error, Result};
 use crate::header::format_err;
+use crate::lake::Lake;
 use crate::lcm::write_file_header;
 use crate::ledgers::{HeaderEntry, Offset, header_entry, hex, write_hdr, write_idx};
+use crate::xdr::{decode_batch, history_entry, ledger_sequence, network_id};
 
 const PART_SIZE: usize = 64 << 20;
 const UPLOADS: usize = 4;
@@ -51,13 +50,13 @@ struct Lcm {
 }
 
 pub async fn pack_chunk(
-    lake: &DataLake,
+    lake: &Lake,
     store: &dyn ObjectStore,
     opts: &PackOptions,
 ) -> Result<ChunkInfo> {
     let first = first_ledger(opts.chunk);
     let last = opts.last.unwrap_or(u32::MAX).min(first + CHUNK_LEDGERS - 1);
-    let network = &lake.config().network_passphrase;
+    let network = lake.passphrase();
     let path = |ext| Path::from(chunk_path(&opts.network_dir, opts.chunk, ext));
 
     // 1. The .lcm, streamed into a multipart upload; aborted on any error so nothing is left behind.
@@ -138,7 +137,7 @@ pub async fn pack_chunk(
 }
 
 async fn write_lcm(
-    lake: &DataLake,
+    lake: &Lake,
     upload: &mut WriteMultipart,
     network: &str,
     first: u32,
@@ -158,10 +157,8 @@ async fn write_lcm(
     let (mut tx, mut accounts) = (Vec::new(), Vec::new());
     let mut prev = opts.prev_hash;
     let net = network_id(network);
-    // shortcut: pubnet's lake URL; take it from PackOptions when another network is packed.
-    let lake_http = HttpBuilder::new().with_url(PUBNET_URL).build()?;
     let mut fetches = stream::iter(first..=last)
-        .map(|ledger| fetch_one(lake, &lake_http, net, ledger))
+        .map(|ledger| fetch_one(lake, net, ledger))
         .buffered(opts.concurrency);
 
     for ledger in first..=last {
@@ -214,36 +211,17 @@ async fn write_lcm(
     })
 }
 
-/// Fetches one ledger, checks MD5 against the lake's ETag, then decodes and checks it off the async threads.
-async fn fetch_one(
-    lake: &DataLake,
-    lake_http: &HttpStore,
-    net: [u8; 32],
-    ledger: u32,
-) -> Result<Option<Fetched>> {
-    // 1. Fetch; a 404 is fine only for ledgers 0 and 1. The engine gives the key, object_store the ETag.
-    let got = match lake_http.get(&Path::from(lake.object_key(ledger))).await {
-        Ok(got) => got,
-        Err(object_store::Error::NotFound { .. }) if ledger < 2 => return Ok(None),
-        Err(object_store::Error::NotFound { .. }) => return Err(Error::MissingLedger(ledger)),
-        Err(e) => return Err(e.into()),
+/// Fetches one ledger (MD5 checked against the lake's ETag), then decodes and checks it off the async threads.
+async fn fetch_one(lake: &Lake, net: [u8; 32], ledger: u32) -> Result<Option<Fetched>> {
+    // 1. Fetch; a missing ledger is fine only for ledgers 0 and 1, which never existed.
+    let Some(record) = lake.fetch(ledger).await? else {
+        return if ledger < 2 {
+            Ok(None)
+        } else {
+            Err(Error::MissingLedger(ledger))
+        };
     };
-    let etag = got
-        .meta
-        .e_tag
-        .clone()
-        .map(|e| e.trim_matches('"').to_string());
-    let record = got.bytes().await?;
-    // 2. The lake's ETag is the object's MD5: proves we got the bytes it stored.
-    let md5 = hex(&Md5::digest(&record));
-    if etag.as_deref() != Some(md5.as_str()) {
-        return Err(Error::Md5Mismatch {
-            ledger,
-            got: md5,
-            etag: etag.unwrap_or_default(),
-        });
-    }
-    // 3. Decoding is CPU work: off the async threads, so many ledgers decode at once.
+    // 2. Decoding is CPU work: off the async threads, so many ledgers decode at once.
     tokio::task::spawn_blocking(move || check_ledger(record, net, ledger))
         .await
         .map_err(std::io::Error::other)?
@@ -267,11 +245,7 @@ fn check_ledger(record: Bytes, net: [u8; 32], ledger: u32) -> Result<Fetched> {
         });
     }
     // 2. sha256 of the header must equal the hash it claims.
-    let history = match meta {
-        LedgerCloseMeta::V0(m) => &m.ledger_header,
-        LedgerCloseMeta::V1(m) => &m.ledger_header,
-        LedgerCloseMeta::V2(m) => &m.ledger_header,
-    };
+    let history = history_entry(meta);
     if Sha256::digest(history.header.to_xdr(Limits::none())?).as_slice() != history.hash.0 {
         return Err(Error::HashChain {
             ledger,
@@ -291,6 +265,7 @@ fn check_ledger(record: Bytes, net: [u8; 32], ledger: u32) -> Result<Fetched> {
     })
 }
 
+// TODO(8.3): write `chunks/{id}.txidx` / `.acctidx` with chunk_path, list them in `files`, drop work_path.
 /// `work/txidx/004092.idx`: merged into the public indexes later, then deleted.
 fn work_path(index: &str, chunk: u32) -> Path {
     Path::from(format!("work/{index}/{chunk:06}.idx"))
