@@ -1,14 +1,3 @@
-//! `.lcm` data file (docs/format.md, ".lcm").
-//!
-//! File = one zstd *skippable frame* holding the shared header (so `zstd -d` still decodes the whole
-//! file and ignores it), then one record per present ledger, in ledger order.
-//! Skippable frame: magic u32 LE 0x184D2A50, size u32 LE, then `size` bytes (the shared header).
-//! Record: one zstd frame (with content checksum) whose content is the XDR of a `LedgerCloseMetaBatch`
-//! holding exactly one `LedgerCloseMeta`. Defined by Stellar's XDR, not by any tool that writes it.
-//!
-//! The file is self-describing: `.idx` and `.hdr` can be rebuilt from it alone (task 3), like
-//! Old Faithful rebuilding indexes from a CAR.
-
 use crate::error::Result;
 use crate::header::{Header, format_err};
 
@@ -37,6 +26,7 @@ pub fn write_file_header(network: &str, first: u32, count: u32) -> Vec<u8> {
 /// Parses the skippable frame at the start of a `.lcm`; returns the header and where records start.
 /// Rejects a file that isn't `kind = ledgers` with `codec = zstd`; the caller checks network and range.
 pub fn read_file_header(bytes: &[u8]) -> Result<(Header, usize)> {
+    // 1. Skippable-frame magic and size: the wrapper that lets `zstd -d` skip our header.
     let file = ".lcm";
     if bytes.len() < 8 || u32::from_le_bytes(bytes[..4].try_into().unwrap()) != SKIPPABLE_MAGIC {
         return Err(format_err(file, "no skippable-frame header".into()));
@@ -48,6 +38,7 @@ pub fn read_file_header(bytes: &[u8]) -> Result<(Header, usize)> {
             format!("header frame of {size} bytes runs past the end"),
         )
     })?;
+    // 2. The shared header inside it, which must fill the frame exactly.
     let (header, h) = Header::parse(frame, file)?;
     if h != size {
         return Err(format_err(
@@ -55,6 +46,7 @@ pub fn read_file_header(bytes: &[u8]) -> Result<(Header, usize)> {
             format!("header length {h} != frame size {size}"),
         ));
     }
+    // 3. Only `ledgers` files in `zstd`; the caller checks network and range.
     header.expect("kind", KIND, file)?;
     header.expect("codec", CODEC, file)?;
     Ok((header, 8 + size))

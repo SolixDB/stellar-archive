@@ -82,6 +82,7 @@ impl Header {
 
     /// Parses the header at the start of `bytes`; returns it and H. Untrusted input: never panics.
     pub fn parse(bytes: &[u8], file: &'static str) -> Result<(Self, usize)> {
+        // 1. Fixed part: magic, H and version; nothing else is trusted until these check out.
         if bytes.len() < FIXED || &bytes[..8] != MAGIC {
             return Err(format_err(file, "no SLXDBIDX header".into()));
         }
@@ -93,9 +94,11 @@ impl Header {
                 format!("header version {version}, want {VERSION}"),
             ));
         }
+        // 2. H must fit inside the bytes we have.
         if h < FIXED || h > bytes.len() {
             return Err(format_err(file, format!("header length {h} out of range")));
         }
+        // 3. Pairs, each read with a bounds check; any byte left before H means a damaged header.
         let mut rest = &bytes[FIXED..h];
         let mut pairs = Vec::with_capacity(bytes[14] as usize);
         for _ in 0..bytes[14] {

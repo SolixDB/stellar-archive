@@ -188,6 +188,7 @@ fn ledger_body<'a>(
     entry_size: usize,
     file: &'static str,
 ) -> Result<&'a [u8]> {
+    // 1. Right kind of file, network, range and data file.
     let (header, h) = Header::parse(bytes, file)?;
     header.expect("kind", kind, file)?;
     header.expect("network", network, file)?;
@@ -195,6 +196,7 @@ fn ledger_body<'a>(
     if let Some(sha) = data_sha256 {
         header.expect("data_sha256", &hex(sha), file)?;
     }
+    // 2. The size must match count exactly: no short or padded files.
     let count: usize = header
         .get("count")
         .and_then(|c| c.parse().ok())
