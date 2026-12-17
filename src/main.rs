@@ -8,7 +8,12 @@ use stellar_engine::{DataLake, PUBNET_PASSPHRASE, PUBNET_URL};
 async fn main() -> anyhow::Result<()> {
     // TODO(2.8): parse args from std::env::args (no clap for 4 flags); usage on anything else.
     let (chunk, out): (u32, String) = todo!("2.8");
-    let opts = PackOptions { chunk, network_dir: "pubnet".into(), concurrency: 32, prev_hash: None };
+    let opts = PackOptions {
+        chunk,
+        network_dir: "pubnet".into(),
+        concurrency: 32,
+        prev_hash: None,
+    };
 
     let lake = DataLake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await?;
     let store = open_store(&out)?;

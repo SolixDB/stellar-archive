@@ -13,7 +13,11 @@ pub enum Error {
     MissingLedger(u32),
 
     #[error("ledger {ledger}: MD5 {got} != lake ETag {etag}")]
-    Md5Mismatch { ledger: u32, got: String, etag: String },
+    Md5Mismatch {
+        ledger: u32,
+        got: String,
+        etag: String,
+    },
 
     /// sha256(header) != hash, or previousLedgerHash != the previous ledger's hash.
     #[error("ledger {ledger}: hash chain broken ({reason})")]

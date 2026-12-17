@@ -2020,6 +2020,7 @@ dependencies = [
  "stellar-xdr",
  "thiserror",
  "tokio",
+ "zstd",
 ]
 
 [[package]]

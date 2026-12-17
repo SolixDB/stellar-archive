@@ -40,7 +40,10 @@ pub fn account_key(address: &str) -> u64 {
 ///            Dedupe per ledger (one entry per address).
 /// TODO(4.7): rule 7 (op target accounts) and TODO(4.8): muxed ScAddress in event topics: not in
 ///            `addresses()`; add them here on top of it.
-pub fn ledger_entries(meta: &LedgerCloseMeta, network_id: [u8; 32]) -> Result<(Vec<Entry>, Vec<Entry>)> {
+pub fn ledger_entries(
+    meta: &LedgerCloseMeta,
+    network_id: [u8; 32],
+) -> Result<(Vec<Entry>, Vec<Entry>)> {
     let _ = (meta, network_id);
     todo!("4.3, 4.4")
 }

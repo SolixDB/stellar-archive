@@ -32,7 +32,11 @@ pub struct PackOptions {
 /// TODO(2.6): after the last ledger: finish `.lcm`; put `.idx`, `.hdr` (write_idx/write_hdr with the
 ///            .lcm sha256 and crate::PACKER), and the work files (task 4).
 /// TODO(2.7): HEAD every object, compare sizes; then put `{id}.json` last and return it.
-pub async fn pack_chunk(lake: &DataLake, store: &dyn ObjectStore, opts: &PackOptions) -> Result<ChunkInfo> {
+pub async fn pack_chunk(
+    lake: &DataLake,
+    store: &dyn ObjectStore,
+    opts: &PackOptions,
+) -> Result<ChunkInfo> {
     let _ = (lake, store, opts);
     todo!("2.2 - 2.7")
 }
