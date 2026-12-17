@@ -1,0 +1,26 @@
+[package]
+name = "stellar-archive"
+version = "0.1.0"
+edition = "2024"
+description = "Packs the Stellar data lake into the SolixDB archive: chunk files and lookup indexes"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SolixDB/stellar-archive"
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+futures-util = "0.3.34"
+humantime = "2.4.0"
+md-5 = "0.11.0"
+object_store = { version = "0.14.3", features = ["aws"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+# shortcut: path dep needs ../stellar-engine side by side; switch to a git dep before CI runs it (task 6)
+stellar-engine = { package = "solixdb-stellar-engine", path = "../stellar-engine" }
+stellar-xdr = "30"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+anyhow = "1.0.105"

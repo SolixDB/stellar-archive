@@ -1,0 +1,20 @@
+/target
+/out
+/fixtures/lake
+/tasks
+# Added by code-review-graph
+.code-review-graph/
+.mcp.json
+.opencode.json
+.claude/
+.cursor/
+.gemini/
+.kiro/
+.qoder/
+.github/code-review-graph.instruction.md
+.cursorrules
+.windsurfrules
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+QODER.md

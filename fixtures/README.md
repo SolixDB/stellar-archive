@@ -1,0 +1,1 @@
+Golden files in the archive v1 format (`docs/archive-format.md`): pubnet ledgers 0–4 in one tail-format file. Ledgers 0 and 1 don't exist (zero-length `.idx` entries, all-zero `.hdr` entries); 2–4 are the lake's bytes unchanged.

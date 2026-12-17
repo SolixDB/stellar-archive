@@ -1,0 +1,21 @@
+# Task 6: closes O8 (pack time on a standard runner) and gives an early answer to O1 (B2 vs lake).
+name: speed-test
+on:
+  workflow_dispatch:
+    inputs:
+      chunk: { description: "Chunk to pack and read back", required: true, default: "4092" }
+jobs:
+  speed:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+      AWS_REGION: ${{ secrets.B2_REGION }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      # TODO(6.5): time the pack, then run the speed example; write both into $GITHUB_STEP_SUMMARY.
+      - run: time ./target/release/stellar-archive pack --chunk ${{ inputs.chunk }} --out s3://${{ secrets.B2_TEST_BUCKET }}
+      - run: cargo run --release --example speed -- --chunk ${{ inputs.chunk }} --threads 16
