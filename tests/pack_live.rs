@@ -123,6 +123,42 @@ async fn missing_ledger_writes_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A second pack of a complete chunk returns its `.json` and leaves every file alone.
+#[tokio::test]
+#[ignore = "live: SDF lake"]
+async fn second_pack_skips() {
+    let dir = temp_dir("skip");
+    let info = pack(&dir, 0, LAST).await.unwrap();
+    // Same size, different bytes: only a skip leaves this in place (a repack would restore it).
+    let lcm = dir.join("pubnet/v1/chunks/000000.lcm");
+    std::fs::write(&lcm, vec![0u8; info.files.lcm.size as usize]).unwrap();
+    let again = pack(&dir, 0, LAST).await.unwrap();
+    assert_eq!(again, info, "skip returns the stored .json");
+    assert!(
+        read(&dir, "lcm").iter().all(|&b| b == 0),
+        ".lcm was repacked"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chunk whose `.json` is there but a file is missing, or that was packed to a different
+/// `last`, is packed again.
+#[tokio::test]
+#[ignore = "live: SDF lake"]
+async fn incomplete_chunk_repacks() {
+    let dir = temp_dir("repack");
+    let info = pack(&dir, 0, LAST).await.unwrap();
+    let hdr = read(&dir, "hdr");
+    std::fs::remove_file(dir.join("pubnet/v1/chunks/000000.hdr")).unwrap();
+    let again = pack(&dir, 0, LAST).await.unwrap();
+    assert_eq!(again.files, info.files);
+    assert_eq!(read(&dir, "hdr"), hdr, ".hdr not rewritten");
+
+    let longer = pack(&dir, 0, LAST + 10).await.unwrap();
+    assert_eq!(longer.last, LAST + 10, "a different last must not skip");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every file under `dir` (empty folders don't count).
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {

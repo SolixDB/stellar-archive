@@ -310,7 +310,7 @@ One command writes every file: `stellar-archive pack`. It does in one pass what 
 6. Return the files' sizes and sha256 for the manifest. `pack` never writes the manifest itself.
 
 - **Deterministic:** the same chunk always gives the same bytes (`fixtures/archive` tests this).
-- **Re-runnable:** a chunk already in the manifest with the same sha256 is skipped. A crashed run publishes nothing; its unfinished multipart upload is aborted, and the hourly job aborts any older than a day.
+- **Re-runnable:** a chunk whose `chunks/{id}.json` exists, covers the same ledgers and lists the sizes its files have is skipped (that file is written last, so it marks a finished chunk). A crashed run publishes nothing; its unfinished multipart upload is aborted, and the hourly job aborts any older than a day.
 - **Missing ledgers:** as in [Chunks](#chunks): network errors are retried, any missing ledger (other than 0, 1) fails the chunk.
 
 ### Tail files

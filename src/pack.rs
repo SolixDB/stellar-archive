@@ -57,6 +57,10 @@ pub async fn pack_chunk(
     let network = lake.passphrase();
     let path = |ext| Path::from(chunk_path(&opts.network_dir, opts.chunk, ext));
 
+    if let Some(info) = existing(store, &opts.network_dir, opts.chunk, last).await? {
+        return Ok(info);
+    }
+
     // 1. The .lcm, streamed into a multipart upload; aborted on any error so nothing is left behind.
     let mut upload =
         WriteMultipart::new_with_chunk_size(store.put_multipart(&path("lcm")).await?, PART_SIZE);
@@ -119,6 +123,44 @@ pub async fn pack_chunk(
     let json = serde_json::to_vec_pretty(&info).expect("ChunkInfo serializes");
     store.put(&path("json"), json.into()).await?;
     Ok(info)
+}
+
+/// The stored `{id}.json` if this chunk is already complete: same `last`, every file at its size.
+async fn existing(
+    store: &dyn ObjectStore,
+    network_dir: &str,
+    chunk: u32,
+    last: u32,
+) -> Result<Option<ChunkInfo>> {
+    let path = |ext| Path::from(chunk_path(network_dir, chunk, ext));
+    // 1. No .json: not done. It is written last, so it marks a finished chunk.
+    let json = match store.get(&path("json")).await {
+        Ok(got) => got.bytes().await?,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let info: ChunkInfo =
+        serde_json::from_slice(&json).map_err(|e| format_err("json", e.to_string()))?;
+    // 2. A pack to a different last is not this one.
+    if info.last != last {
+        return Ok(None);
+    }
+    // 3. Every file there, at the size the .json lists.
+    let f = &info.files;
+    for (ext, size) in [
+        ("lcm", f.lcm.size),
+        ("idx", f.idx.size),
+        ("hdr", f.hdr.size),
+        ("txidx", f.txidx.size),
+        ("acctidx", f.acctidx.size),
+    ] {
+        match store.head(&path(ext)).await {
+            Ok(meta) if meta.size == size => {}
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(info))
 }
 
 async fn write_lcm(
