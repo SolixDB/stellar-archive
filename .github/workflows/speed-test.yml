@@ -53,9 +53,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Read back from B2 and from the lake (O1)
         run: |
+          # pipefail: a failed read must fail the step, not be hidden by tee.
+          # tee: the table also lands in the log, where `gh run view --log` can read it.
+          set -o pipefail
           {
             echo "## Read (O1)"
             echo
             ./target/release/examples/speed --chunk "$CHUNK" --store "s3://$BUCKET" \
               --threads "$THREADS" --ledgers "$LEDGERS"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
