@@ -1,6 +1,3 @@
-//! Reading Stellar's own XDR: lake records and the ledgers inside them.
-//! Only `stellar-xdr` types: the archive depends on no other SolixDB repo.
-
 use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};

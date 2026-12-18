@@ -1,8 +1,3 @@
-//! Rebuild every derived chunk file (`.idx`, `.hdr`, `.txidx`, `.acctidx`) from a `.lcm` alone, no lake.
-//! Proves the data file is self-sufficient: index formats can change later (new kind/version, new
-//! files next to the old) without ever touching `.lcm`.
-//! Streams the `.lcm`: memory holds the entries and about one record, not the file.
-
 use std::io::Read;
 
 use sha2::{Digest, Sha256};

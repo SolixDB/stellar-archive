@@ -43,6 +43,8 @@ struct Fetched {
 /// What writing the `.lcm` produced.
 struct Lcm {
     derived: Derived,
+    /// `previousLedgerHash` of ledger `first`: the hash of the ledger before the chunk (zero for chunk 0).
+    prev_hash: [u8; 32],
     sha256: [u8; 32],
     size: u64,
 }
@@ -113,7 +115,7 @@ pub async fn pack_chunk(
         chunk: opts.chunk,
         first,
         last,
-        prev_hash: hex(&opts.prev_hash.unwrap_or_default()),
+        prev_hash: hex(&lcm.prev_hash),
         first_hash,
         last_hash,
         files,
@@ -186,6 +188,7 @@ async fn write_lcm(
         ..Derived::default()
     };
     let mut prev = opts.prev_hash;
+    let mut first_prev = [0u8; 32];
     let net = network_id(network);
     let mut fetches = stream::iter(first..=last)
         .map(|ledger| fetch_one(lake, net, ledger))
@@ -217,6 +220,9 @@ async fn write_lcm(
             });
         }
         prev = Some(entry.hash);
+        if ledger == first {
+            first_prev = prev_hash;
+        }
 
         // 5. Record the entry and stream the bytes out; at most UPLOADS parts in flight.
         d.offsets.push(Offset {
@@ -233,6 +239,7 @@ async fn write_lcm(
     }
     Ok(Lcm {
         derived: d,
+        prev_hash: first_prev,
         sha256: sha.finalize().into(),
         size,
     })

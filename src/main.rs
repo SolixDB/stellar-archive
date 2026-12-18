@@ -1,10 +1,11 @@
 use anyhow::Context;
 use std::path::Path;
 use stellar_archive::{
-    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, open_store, pack_chunk, reindex,
+    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, open_store, pack_chunk, parse_hash,
+    reindex, write_manifest,
 };
 
-const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR";
+const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR | stellar-archive manifest --store DIR";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -13,6 +14,15 @@ async fn main() -> anyhow::Result<()> {
         && cmd == "reindex"
     {
         return reindex_file(lcm, out);
+    }
+    if let [cmd, flag, out] = args.as_slice()
+        && cmd == "manifest"
+        && flag == "--store"
+    {
+        let store = open_store(out)?;
+        let manifest = write_manifest(store.as_ref(), "pubnet", PUBNET_PASSPHRASE).await?;
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
+        return Ok(());
     }
 
     // 1. Flags; anything unexpected prints usage and exits 2.
@@ -70,12 +80,4 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Option<(PackOptions, St
     }
     opts.chunk = chunk?;
     Some((opts, out?))
-}
-
-fn parse_hash(hex: &str) -> Option<[u8; 32]> {
-    let mut hash = [0u8; 32];
-    for (i, byte) in hash.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    (hex.len() == 64).then_some(hash)
 }

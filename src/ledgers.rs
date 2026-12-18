@@ -1,10 +1,3 @@
-//! `.idx` (`ledger-offsets`, 12 B/entry) and `.hdr` (`ledger-headers`, 40 B/entry).
-//! One entry per ledger number from `first`; length 0 / all-zero = no such ledger (0 and 1).
-//!
-//! Both files carry `data_sha256`: the sha256 of the `.lcm` they describe, so an index can never be
-//! paired with the wrong data file (Old Faithful puts the CAR's root CID in every index for the same reason).
-//! Keys, in spec order: kind, network, first, count, data_sha256, then `packer` when given.
-
 use stellar_xdr::LedgerCloseMeta;
 
 use crate::error::Result;
@@ -148,6 +141,15 @@ pub fn header_entry(meta: &LedgerCloseMeta) -> HeaderEntry {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 64 hex chars → 32 bytes; None on anything else.
+pub fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+    let mut hash = [0u8; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    (hex.len() == 64).then_some(hash)
 }
 
 fn ledger_header(

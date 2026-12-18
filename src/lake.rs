@@ -1,6 +1,3 @@
-//! The SDF data lake: where `pack` reads ledgers from.
-//! Layout: SDF's "Ledger Metadata Storage" (`.config.json`, one zstd XDR object per batch).
-
 use bytes::Bytes;
 use md5::Md5;
 use object_store::ObjectStoreExt;

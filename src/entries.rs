@@ -1,11 +1,3 @@
-//! Tx and account index entries, and the per-chunk index files (docs/format.md, "Lookup indexes").
-//!
-//! Entry: key u64 LE, ledger u32 LE (12 bytes). Sorted by (key, ledger), no duplicates.
-//! Chunk index file: shared header in spec order (kind = tx-ledger | account-ledger, network, extract = 1,
-//! level = chunk, generation = 0, shard = 0, shard_bits = 0, count, block = 1024, first, data_sha256,
-//! then `packer` when given), then the fence table (first entry of each 1,024-entry block), then the entries.
-//! Paths: `{network}/v1/chunks/{id:06}.txidx` and `.acctidx`, next to the chunk's `.lcm`; never deleted.
-
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
     AccountId, Claimant, ContractEvent, ContractEventBody, FeeBumpTransactionInnerTx, HostFunction,

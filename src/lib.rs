@@ -1,6 +1,3 @@
-//! SolixDB archive v1: the file format and the packer.
-//! Spec (the contract with every reader and the gateway): `docs/format.md`.
-
 mod chunk;
 mod entries;
 mod error;
@@ -8,6 +5,7 @@ mod header;
 mod lake;
 mod lcm;
 mod ledgers;
+mod manifest;
 mod pack;
 mod reindex;
 mod store;
@@ -22,8 +20,9 @@ pub use header::{Header, MAGIC, VERSION};
 pub use lake::{Lake, PUBNET_PASSPHRASE, PUBNET_URL};
 pub use lcm::{frame_len, read_file_header, write_file_header};
 pub use ledgers::{
-    HeaderEntry, Offset, header_entry, hex, read_hdr, read_idx, write_hdr, write_idx,
+    HeaderEntry, Offset, header_entry, hex, parse_hash, read_hdr, read_idx, write_hdr, write_idx,
 };
+pub use manifest::{Latest, Manifest, write_manifest};
 pub use pack::{PackOptions, pack_chunk};
 pub use reindex::{Derived, Reindexed, reindex};
 pub use store::open_store;

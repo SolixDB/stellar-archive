@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use stellar_archive::{
-    ChunkInfo, Error, Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, hex, open_store,
-    pack_chunk, read_chunk_index, read_hdr, read_idx, reindex,
+    ChunkInfo, Error, Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, decode_batch,
+    header_entry, hex, open_store, pack_chunk, read_chunk_index, read_hdr, read_idx, reindex,
 };
 
 const LAST: u32 = 499;
@@ -92,6 +92,11 @@ async fn json_matches_files() {
         assert_eq!(hex(&Sha256::digest(&bytes)), file.sha256, ".{ext} sha256");
     }
     assert_eq!((info.first, info.last), (0, LAST));
+    assert_eq!(
+        info.prev_hash,
+        "0".repeat(64),
+        "chunk 0 has no ledger before it"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -156,6 +161,23 @@ async fn incomplete_chunk_repacks() {
 
     let longer = pack(&dir, 0, LAST + 10).await.unwrap();
     assert_eq!(longer.last, LAST + 10, "a different last must not skip");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `{id}.json` `prev_hash` is the hash of ledger `first - 1`, read from the ledger's own header:
+/// chunks packed in parallel (no `--prev-hash`) can still be chained.
+#[tokio::test]
+#[ignore = "live: SDF lake"]
+async fn prev_hash_is_the_ledger_before() {
+    let dir = temp_dir("prev");
+    let info = pack(&dir, 1, 16_001).await.unwrap();
+    let lake = Lake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await.unwrap();
+    let record = lake.fetch(15_999).await.unwrap().expect("ledger 15999");
+    let batch = decode_batch(&record).unwrap();
+    assert_eq!(
+        info.prev_hash,
+        hex(&header_entry(&batch.ledger_close_metas[0]).hash)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

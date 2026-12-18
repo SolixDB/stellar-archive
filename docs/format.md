@@ -283,7 +283,7 @@ https://archive.solixdb.com/pubnet/v1/chunks/004092.lcm
 A mirror is a plain copy of the tree on another host (`rclone sync`); nothing in the files names a host.
 
 - **Storage:** a **private** Backblaze B2 bucket. The only way in is a Cloudflare Worker (Workers Paid) holding a **read-only** B2 key as a secret. No one can download from B2 directly, so B2's paid egress (free only up to 3× stored per month) is never triggered; B2 → Cloudflare is free. Cloudflare's CDN terms require a paid service such as Workers to serve large files hosted outside Cloudflare.
-- **Worker rules:** `GET` and `HEAD` only, paths under `pubnet/v1/` only (anything else is 404); `Range` passed through unchanged; responses streamed, never buffered; CORS open (`Access-Control-Allow-Origin: *`, exposes `Content-Range`, `Content-Length`, `ETag`, `Accept-Ranges`) so the site can read files from the browser.
+- **Worker rules:** `GET` and `HEAD` only, paths under `pubnet/v1/` only (anything else is 404); `Range` passed through unchanged; responses streamed, never buffered; CORS open (`Access-Control-Allow-Origin: *`, exposes `Content-Range`, `Content-Length`, `ETag`, `Accept-Ranges`) so the site can read files from the browser; `Content-Type` set by extension (`.json` → `application/json`, everything else `application/octet-stream`), since objects are stored without one.
 - **Caching:**
 
 | Files | Cached at Cloudflare | Why |
@@ -292,7 +292,7 @@ A mirror is a plain copy of the tree on another host (`rclone sync`); nothing in
 | `.idx`, `.hdr`, index shards | 1 year, `immutable` | Written once, never changed |
 | `manifest.json` | 60 s | Changes every hour; readers see new ledgers within ~1 min |
 
-- **B2 bucket:** lifecycle "keep only the last version" (an overwritten or deleted file is removed after 1 day; only the manifest is overwritten, tail files are deleted after sealing). `Content-Type`: `application/octet-stream`, manifest `application/json`.
+- **B2 bucket:** lifecycle "keep only the last version" (an overwritten or deleted file is removed after 1 day; only the manifest is overwritten, tail files are deleted after sealing).
 - **Fixing a published file** (should never happen): rewrite it, then purge that URL from Cloudflare's cache.
 - The Worker is its own repo (`SolixDB/archive-gateway`, TypeScript, deployed with `wrangler`). It shares no code with the packer; this path layout is the only contract between them.
 
@@ -395,7 +395,7 @@ Two kinds of JSON file: one small manifest that changes, and one small file per 
 | `tail` | every reader | Unsealed ledgers, oldest first, with each file's size and sha256 (at most ~24 entries) |
 | `latest` | hourly job, site | Restart point and hash-chain link for the next tail; freshness on the site. Hashes are lowercase hex |
 | `size_bytes` | site | Total stored size |
-| `indexes` | API, hourly and monthly jobs | Current generation of each level of each index (folder, shard count). `base` + `recent` cover exactly the chunks in `sealed`; `tail` exactly the files in `tail` |
+| `indexes` | API, hourly and monthly jobs | Current generation of each level of each index (folder, shard count). `base` + `recent` cover exactly the chunks in `sealed`; `tail` exactly the files in `tail`. Absent until the first index is built |
 
 ### `{network}/v1/chunks/{id:06}.json` (written once; cached 1 year)
 

@@ -1,5 +1,3 @@
-//! Chunk arithmetic, object paths and `chunks/{id}.json` (docs/format.md, "Chunks" and "Manifest").
-
 use serde::{Deserialize, Serialize};
 
 pub const CHUNK_LEDGERS: u32 = 16_000;
