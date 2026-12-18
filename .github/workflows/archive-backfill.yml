@@ -1,0 +1,123 @@
+# Packs chunks first..last from the SDF lake into the archive bucket, then writes manifest.json.
+# Rerun-safe: pack skips chunks already complete, so "Re-run failed jobs" finishes a broken run.
+name: archive-backfill
+on:
+  workflow_dispatch:
+    inputs:
+      first: { description: "First chunk", required: true, default: "3805" }
+      last: { description: "Last chunk (the newest one the lake has whole)", required: true }
+      chunks_per_job: { description: "Chunks per pack job", required: true, default: "15" }
+      concurrency: { description: "Ledgers fetched at once per pack", required: true, default: "32" }
+# One writer of manifest.json at a time; the hourly job joins this group.
+concurrency:
+  group: archive-writer
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+    env:
+      # Inputs reach the shell as env vars, never pasted into the script.
+      FIRST: ${{ inputs.first }}
+      LAST: ${{ inputs.last }}
+      PER_JOB: ${{ inputs.chunks_per_job }}
+      CONC: ${{ inputs.concurrency }}
+      AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+      AWS_REGION: ${{ secrets.B2_REGION }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+      BUCKET: ${{ secrets.B2_BUCKET }}
+    steps:
+      - name: Check inputs and secrets
+        run: |
+          for v in FIRST LAST PER_JOB CONC; do
+            [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "::error::$v must be a number"; exit 1; }
+          done
+          (( FIRST <= LAST )) || { echo "::error::first > last"; exit 1; }
+          (( PER_JOB > 0 && CONC > 0 )) || { echo "::error::chunks_per_job and concurrency must be > 0"; exit 1; }
+          for v in AWS_ENDPOINT AWS_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY BUCKET; do
+            [ -n "${!v}" ] || { echo "::error::secret for $v is not set"; exit 1; }
+          done
+      - name: Split chunks into groups
+        id: groups
+        run: |
+          groups=$(seq "$FIRST" "$LAST" | jq -R . | jq -sc --argjson n "$PER_JOB" \
+            '[range(0; length; $n) as $i | .[$i:$i+$n] | join(" ")]')
+          count=$(jq length <<< "$groups")
+          (( count <= 256 )) || { echo "::error::$count jobs, GitHub allows 256: raise chunks_per_job"; exit 1; }
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          echo "Chunks $FIRST–$LAST in $count jobs" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --bin stellar-archive
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stellar-archive
+          path: target/release/stellar-archive
+          retention-days: 7
+
+  pack:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        ids: ${{ fromJson(needs.plan.outputs.groups) }}
+    env:
+      IDS: ${{ matrix.ids }}
+      CONC: ${{ inputs.concurrency }}
+      AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+      AWS_REGION: ${{ secrets.B2_REGION }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+      BUCKET: ${{ secrets.B2_BUCKET }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: stellar-archive
+      - name: Pack
+        run: |
+          chmod +x stellar-archive
+          # A skipped (already complete) chunk shows as ~1 s.
+          printf '| Chunk | Seconds | .lcm MB |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+          for id in $IDS; do
+            start=$(date +%s)
+            if ! ./stellar-archive pack --chunk "$id" --out "s3://$BUCKET" --concurrency "$CONC" > chunk.json; then
+              echo "| $id | failed | |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::chunk $id failed"
+              exit 1
+            fi
+            secs=$(( $(date +%s) - start ))
+            echo "| $id | $secs | $(( $(jq '.files.lcm.size' chunk.json) / 1000000 )) |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  manifest:
+    needs: pack
+    runs-on: ubuntu-latest
+    # Secrets only in jobs that touch the bucket; the build job never sees them.
+    env:
+      AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+      AWS_REGION: ${{ secrets.B2_REGION }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+      BUCKET: ${{ secrets.B2_BUCKET }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: stellar-archive
+      - name: Write manifest.json
+        run: |
+          chmod +x stellar-archive
+          ./stellar-archive manifest --store "s3://$BUCKET" > manifest.json
+          {
+            echo '```json'
+            cat manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
