@@ -16,7 +16,7 @@ jobs:
       AWS_REGION: ${{ secrets.B2_REGION }}
       AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
-      BUCKET: ${{ secrets.B2_TEST_BUCKET }}
+      BUCKET: ${{ secrets.B2_BUCKET }}
       # Inputs reach the shell as env vars, never pasted into the script.
       CHUNK: ${{ inputs.chunk }}
       LEDGERS: ${{ inputs.ledgers }}
