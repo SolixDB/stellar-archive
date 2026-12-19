@@ -4,9 +4,10 @@ use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
 
-use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, chunk_path};
+use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, chunk_path, first_ledger};
 use crate::error::{Error, Result};
 use crate::header::format_err;
+use crate::lake::Lake;
 use crate::ledgers::{parse_hash, read_hdr};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,4 +135,30 @@ pub async fn write_manifest(
     let json = serde_json::to_vec_pretty(&manifest).expect("Manifest serializes");
     store.put(&manifest_path, json.into()).await?;
     Ok(manifest)
+}
+
+/// The chunk after the newest sealed one. Gaps lower down (backfills) don't matter.
+pub fn after_sealed(sealed: &[[u32; 2]]) -> Option<u32> {
+    sealed.last().map(|r| r[1] + 1)
+}
+
+/// The next chunk to seal, if the lake has all of it; None if not yet. No manifest: error.
+pub async fn next_chunk(
+    store: &dyn ObjectStore,
+    network_dir: &str,
+    lake: &Lake,
+) -> Result<Option<u32>> {
+    // 1. The manifest; the backfill must have written one.
+    let path = Path::from(format!("{network_dir}/v1/manifest.json"));
+    let bytes = store.get(&path).await?.bytes().await?;
+    let manifest: Manifest =
+        serde_json::from_slice(&bytes).map_err(|e| format_err("manifest", e.to_string()))?;
+
+    // 2. The chunk after the newest sealed one.
+    let next = after_sealed(&manifest.sealed)
+        .ok_or_else(|| format_err("manifest", "no sealed chunks".into()))?;
+
+    // 3. Whole in the lake = its last ledger is there.
+    let last = first_ledger(next) + CHUNK_LEDGERS - 1;
+    Ok(lake.fetch(last).await?.map(|_| next))
 }

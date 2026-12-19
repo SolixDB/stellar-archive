@@ -1,11 +1,11 @@
 use anyhow::Context;
 use std::path::Path;
 use stellar_archive::{
-    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, open_store, pack_chunk, parse_hash,
-    reindex, write_manifest,
+    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, next_chunk, open_store, pack_chunk,
+    parse_hash, reindex, write_manifest,
 };
 
-const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR | stellar-archive manifest --store DIR";
+const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR | stellar-archive manifest --store DIR | stellar-archive next --store DIR";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -22,6 +22,19 @@ async fn main() -> anyhow::Result<()> {
         let store = open_store(out)?;
         let manifest = write_manifest(store.as_ref(), "pubnet", PUBNET_PASSPHRASE).await?;
         println!("{}", serde_json::to_string_pretty(&manifest)?);
+        return Ok(());
+    }
+
+    if let [cmd, flag, out] = args.as_slice()
+        && cmd == "next"
+        && flag == "--store"
+    {
+        // The chunk id, or nothing when the lake doesn't have all of it yet.
+        let lake = Lake::connect(PUBNET_URL, PUBNET_PASSPHRASE).await?;
+        let store = open_store(out)?;
+        if let Some(id) = next_chunk(store.as_ref(), "pubnet", &lake).await? {
+            println!("{id}");
+        }
         return Ok(());
     }
 
