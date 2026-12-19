@@ -1,0 +1,86 @@
+# Every hour: seals each chunk the SDF lake now has whole (pack, same code as the backfill), then
+# writes manifest.json. Nothing to seal: no write. A failed run opens one issue (or comments on it).
+# Rerun-safe: next starts from the manifest, and pack skips chunks already complete.
+name: archive-hourly
+on:
+  schedule:
+    # Minute 17, not 0: GitHub says the start of every hour is high load and runs may be dropped.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      max_chunks: { description: "Most chunks to seal in this run", required: true, default: "10" }
+# One writer of manifest.json at a time; shared with archive-backfill.
+concurrency:
+  group: archive-writer
+  cancel-in-progress: false
+permissions:
+  contents: read
+  issues: write
+jobs:
+  seal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # No secrets in this step: they are only in the step that touches the bucket.
+      - run: cargo build --release --bin stellar-archive
+      - name: Seal whole chunks
+        env:
+          # Empty on a cron run (no inputs): the script falls back to 10.
+          MAX: ${{ inputs.max_chunks }}
+          AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          AWS_REGION: ${{ secrets.B2_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+          BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          MAX=${MAX:-10}
+          [[ "$MAX" =~ ^[0-9]+$ ]] && (( MAX > 0 )) || { echo "::error::max_chunks must be a number > 0"; exit 1; }
+          for v in AWS_ENDPOINT AWS_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY BUCKET; do
+            [ -n "${!v}" ] || { echo "::error::secret for $v is not set"; exit 1; }
+          done
+          bin=./target/release/stellar-archive
+
+          # 1. Seal, oldest first, while the lake has the next chunk whole.
+          packed=0
+          while (( packed < MAX )); do
+            id=$($bin next --store "s3://$BUCKET")
+            [ -n "$id" ] || break
+            (( packed == 0 )) && printf '| Chunk | Seconds | .lcm MB |\n|---|---|---|\n' >> "$GITHUB_STEP_SUMMARY"
+            start=$(date +%s)
+            if ! $bin pack --chunk "$id" --out "s3://$BUCKET" > chunk.json; then
+              echo "| $id | failed | |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::chunk $id failed"
+              exit 1
+            fi
+            echo "| $id | $(( $(date +%s) - start )) | $(( $(jq '.files.lcm.size' chunk.json) / 1000000 )) |" >> "$GITHUB_STEP_SUMMARY"
+            packed=$(( packed + 1 ))
+          done
+
+          # 2. Manifest only if something changed.
+          if (( packed == 0 )); then
+            echo "Nothing to seal" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          $bin manifest --store "s3://$BUCKET" > manifest.json
+          {
+            echo '```json'
+            cat manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # One open issue at most: comment on it if it exists.
+          title="archive-hourly is failing"
+          n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "Run failed: $RUN_URL"
+          fi
