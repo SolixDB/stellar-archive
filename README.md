@@ -1,4 +1,4 @@
-# stellar-archive
+<p align="center"><img src="docs/images/banner.svg" alt="stellar-archive" width="100%"></p>
 
 Packs Stellar's ledger history into the SolixDB archive: one file per 16,000 ledgers plus small index files, served as plain files over HTTP. Any reader can jump to a ledger or stream a range with HTTP range requests, from B2, any S3-compatible store, a mirror or a local folder.
 
