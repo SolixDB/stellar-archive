@@ -247,7 +247,7 @@ Rules version `extract = 1`. Both indexes are defined on the ledger's XDR alone.
 {network}/v1/{txidx|acctidx}/{level}/g{generation:06}/{shard:03x}.idx
 ```
 
-Every entry is in exactly one level. `generation` is the manifest generation that first published it; each generation is a new folder, written once and never changed, so shards cache for a year. The manifest's `indexes` field names the current generation of each level.
+Every entry is in exactly one level. `generation` is the manifest generation that first published it; each generation is a new folder, written once and never changed, so shards cache for a year. The manifest's `indexes` field names the current generation of each level and the chunks it covers.
 
 ### Lookup
 
@@ -375,11 +375,11 @@ Two kinds of JSON file: one small manifest that changes, and one small file per 
   "latest": { "ledger": 65488719, "hash": "…", "close_time": 1794743617 },
   "size_bytes": 830000000000,
   "indexes": {
-    "tx":      { "base":   { "path": "txidx/base/g001100",   "shard_bits": 12 },
-                 "recent": { "path": "txidx/recent/g001234", "shard_bits": 8 },
+    "tx":      { "base":   { "path": "txidx/base/g001100",   "shard_bits": 12, "chunks": [[3805, 4089]] },
+                 "recent": { "path": "txidx/recent/g001234", "shard_bits": 8,  "chunks": [[4090, 4092]] },
                  "tail":   { "path": "txidx/tail/g001240",   "shard_bits": 4 } },
-    "account": { "base":   { "path": "acctidx/base/g001100",   "shard_bits": 12 },
-                 "recent": { "path": "acctidx/recent/g001234", "shard_bits": 8 },
+    "account": { "base":   { "path": "acctidx/base/g001100",   "shard_bits": 12, "chunks": [[3805, 4089]] },
+                 "recent": { "path": "acctidx/recent/g001234", "shard_bits": 8,  "chunks": [[4090, 4092]] },
                  "tail":   { "path": "acctidx/tail/g001240",   "shard_bits": 4 } }
   }
 }
@@ -395,7 +395,7 @@ Two kinds of JSON file: one small manifest that changes, and one small file per 
 | `tail` | every reader | Unsealed ledgers, oldest first, with each file's size and sha256 (at most ~24 entries) |
 | `latest` | hourly job, site | Restart point and hash-chain link for the next tail; freshness on the site. Hashes are lowercase hex |
 | `size_bytes` | site | Total stored size |
-| `indexes` | API, hourly and monthly jobs | Current generation of each level of each index (folder, shard count). `base` + `recent` cover exactly the chunks in `sealed`; `tail` exactly the files in `tail`. Absent until the first index is built |
+| `indexes` | API, hourly and monthly jobs | Current generation of each level of each index: its folder, shard count and, for `base` and `recent`, `chunks`: the inclusive chunk-id ranges it covers. No chunk is in two levels of one index. A chunk in `sealed` but in no level isn't indexed yet, so a key that isn't found may still be in it. `tail` covers exactly the files in `tail`. Absent until the first index is built |
 
 ### `{network}/v1/chunks/{id:06}.json` (written once; cached 1 year)
 
