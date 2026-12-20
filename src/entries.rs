@@ -13,7 +13,7 @@ use crate::xdr::{ledger_sequence, match_envelopes};
 
 pub const ENTRY: usize = 12;
 pub const BLOCK: usize = 1024;
-const EXTRACT: &str = "1";
+pub(crate) const EXTRACT: &str = "1";
 const FILE: &str = "chunk index file";
 const LEVEL: &str = "chunk";
 
@@ -216,12 +216,56 @@ fn muxed(account: &MuxedAccount, out: &mut Vec<String>) {
     out.push(account.clone().account_id().to_string());
 }
 
-/// Sorts and dedups `entries`, then writes header, fence table and entries.
+/// Which file of a lookup index: the header keys that differ between levels and shards.
+pub struct Shard<'a> {
+    pub level: &'a str,
+    pub generation: u64,
+    pub shard: u32,
+    pub shard_bits: u32,
+}
+
+/// The shard a key belongs to: its top `shard_bits` bits (0 bits = one shard for every key).
+pub fn shard_of(key: u64, shard_bits: u32) -> u32 {
+    key.checked_shr(64 - shard_bits).unwrap_or(0) as u32
+}
+
+/// One shard file of a level. Sorts and dedups `entries`.
+pub fn write_shard(
+    kind: &str,
+    network: &str,
+    shard: &Shard,
+    packer: Option<&str>,
+    entries: &mut Vec<Entry>,
+) -> Vec<u8> {
+    write_index(kind, network, shard, &[], packer, entries)
+}
+
+/// A chunk's own index file: one shard, bound to its `.lcm`. Sorts and dedups `entries`.
 pub fn write_chunk_index(
     kind: &str,
     network: &str,
     first: u32,
     data_sha256: &[u8; 32],
+    packer: Option<&str>,
+    entries: &mut Vec<Entry>,
+) -> Vec<u8> {
+    let shard = Shard {
+        level: LEVEL,
+        generation: 0,
+        shard: 0,
+        shard_bits: 0,
+    };
+    let (first, sha) = (first.to_string(), hex(data_sha256));
+    let source = [("first", first.as_str()), ("data_sha256", sha.as_str())];
+    write_index(kind, network, &shard, &source, packer, entries)
+}
+
+/// Sorts and dedups `entries`, then writes header, fence table and entries.
+fn write_index(
+    kind: &str,
+    network: &str,
+    shard: &Shard,
+    source: &[(&str, &str)],
     packer: Option<&str>,
     entries: &mut Vec<Entry>,
 ) -> Vec<u8> {
@@ -231,23 +275,23 @@ pub fn write_chunk_index(
 
     // 2. Header: spec keys in spec order, so the same entries always give the same bytes.
     let (count, block) = (entries.len().to_string(), BLOCK.to_string());
-    let (first, sha) = (first.to_string(), hex(data_sha256));
+    let generation = shard.generation.to_string();
+    let (number, bits) = (shard.shard.to_string(), shard.shard_bits.to_string());
     let mut pairs = vec![
         ("kind", kind),
         ("network", network),
         ("extract", EXTRACT),
-        ("level", LEVEL),
-        ("generation", "0"),
-        ("shard", "0"),
-        ("shard_bits", "0"),
+        ("level", shard.level),
+        ("generation", &generation),
+        ("shard", &number),
+        ("shard_bits", &bits),
         ("count", &count),
         ("block", &block),
-        ("first", &first),
-        ("data_sha256", &sha),
     ];
+    pairs.extend_from_slice(source);
     pairs.extend(packer.map(|p| ("packer", p)));
     // Our own keys and a network passphrase: always within the 255-byte limits.
-    let header = Header::from_pairs(&pairs).expect("chunk index header fits");
+    let header = Header::from_pairs(&pairs).expect("index header fits");
 
     // 3. Fence table (first entry of each block), then every entry.
     let fences = entries.len().div_ceil(BLOCK);
@@ -294,12 +338,17 @@ pub fn read_chunk_index(
     }
 
     // 3. Entries start after the fence table.
-    let (entries, _) = bytes[h + ENTRY * fences..].as_chunks::<ENTRY>();
-    Ok(entries
+    Ok(parse_entries(&bytes[h + ENTRY * fences..]))
+}
+
+/// 12 bytes each: key u64, ledger u32, little-endian.
+pub(crate) fn parse_entries(bytes: &[u8]) -> Vec<Entry> {
+    let (entries, _) = bytes.as_chunks::<ENTRY>();
+    entries
         .iter()
         .map(|e| Entry {
             key: u64::from_le_bytes(e[..8].try_into().unwrap()),
             ledger: u32::from_le_bytes(e[8..].try_into().unwrap()),
         })
-        .collect())
+        .collect()
 }

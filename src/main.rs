@@ -1,11 +1,11 @@
 use anyhow::Context;
 use std::path::Path;
 use stellar_archive::{
-    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, next_chunk, open_store, pack_chunk,
-    parse_hash, reindex, write_manifest,
+    Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, build_base, next_chunk, open_store,
+    pack_chunk, parse_hash, reindex, write_manifest,
 };
 
-const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR | stellar-archive manifest --store DIR | stellar-archive next --store DIR";
+const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR | stellar-archive manifest --store DIR | stellar-archive next --store DIR | stellar-archive index --store DIR";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -35,6 +35,16 @@ async fn main() -> anyhow::Result<()> {
         if let Some(id) = next_chunk(store.as_ref(), "pubnet", &lake).await? {
             println!("{id}");
         }
+        return Ok(());
+    }
+
+    if let [cmd, flag, out] = args.as_slice()
+        && cmd == "index"
+        && flag == "--store"
+    {
+        let store = open_store(out)?;
+        let manifest = build_base(store.as_ref(), "pubnet", PUBNET_PASSPHRASE).await?;
+        println!("{}", serde_json::to_string_pretty(&manifest)?);
         return Ok(());
     }
 

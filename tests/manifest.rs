@@ -135,3 +135,31 @@ async fn empty_store_is_an_error() {
     assert!(run(&dir).await.is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Sealing a chunk rewrites the manifest from the chunk files: the published indexes must survive
+/// it, still naming only the chunks they cover.
+#[tokio::test]
+async fn indexes_survive_a_new_chunk() {
+    let dir = temp_dir("indexes");
+    fake_chunk(&dir, 3, None);
+    run(&dir).await.unwrap();
+
+    // 1. An index over chunk 3 is published.
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(manifest_file(&dir)).unwrap()).unwrap()
+    };
+    let indexes = serde_json::json!({ "tx": { "base": {
+        "path": "txidx/base/g000002", "shard_bits": 12, "chunks": [[3, 3]]
+    } } });
+    let mut published = read();
+    published["indexes"] = indexes.clone();
+    std::fs::write(manifest_file(&dir), published.to_string()).unwrap();
+
+    // 2. Chunk 4 is sealed.
+    fake_chunk(&dir, 4, None);
+    run(&dir).await.unwrap();
+    let after = read();
+    assert_eq!(after["sealed"], serde_json::json!([[3, 4]]));
+    assert_eq!(after["indexes"], indexes);
+    let _ = std::fs::remove_dir_all(&dir);
+}

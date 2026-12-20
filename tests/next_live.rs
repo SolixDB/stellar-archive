@@ -29,6 +29,7 @@ fn write_manifest_with(dir: &Path, sealed: Vec<[u32; 2]>) {
             close_time: 0,
         },
         size_bytes: 0,
+        indexes: Default::default(),
     };
     let p = dir.join("pubnet/v1/manifest.json");
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();

@@ -3,6 +3,7 @@ use std::time::SystemTime;
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, chunk_path, first_ledger};
 use crate::error::{Error, Result};
@@ -24,6 +25,19 @@ pub struct Manifest {
     pub tail: Vec<serde_json::Value>,
     pub latest: Latest,
     pub size_bytes: u64,
+    /// Index (`tx`, `account`) → level (`base`, `recent`, `tail`). Left out until one is built.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub indexes: BTreeMap<String, BTreeMap<String, Level>>,
+}
+
+/// The current generation of one index level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Level {
+    /// Its folder, relative to `v1/`.
+    pub path: String,
+    pub shard_bits: u32,
+    /// Inclusive chunk-id ranges it covers.
+    pub chunks: Vec<[u32; 2]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,16 +120,18 @@ pub async fn write_manifest(
     let entries = read_hdr(&hdr, network, top.first, Some(&lcm_sha))?;
     let close_time = entries.last().map_or(0, |e| e.close_time);
 
-    // 5. generation = stored + 1; the manifest is written last. Content-Type comes from the Worker.
-    let generation = match store.get(&manifest_path).await {
+    // 5. generation = stored + 1, indexes kept as they are: a new chunk isn't in them yet. The
+    //    manifest is written last. Content-Type comes from the Worker.
+    let (generation, indexes) = match store.get(&manifest_path).await {
         Ok(got) => {
-            let old: serde_json::Value = serde_json::from_slice(&got.bytes().await?)
+            let old: Manifest = serde_json::from_slice(&got.bytes().await?)
                 .map_err(|e| format_err("manifest", e.to_string()))?;
-            old["generation"].as_u64().unwrap_or(0) + 1
+            (old.generation + 1, old.indexes)
         }
-        Err(object_store::Error::NotFound { .. }) => 1,
+        Err(object_store::Error::NotFound { .. }) => (1, BTreeMap::new()),
         Err(e) => return Err(e.into()),
     };
+
     let manifest = Manifest {
         format: "solixdb-archive".into(),
         version: "1.0".into(),
@@ -131,6 +147,7 @@ pub async fn write_manifest(
             close_time,
         },
         size_bytes,
+        indexes,
     };
     let json = serde_json::to_vec_pretty(&manifest).expect("Manifest serializes");
     store.put(&manifest_path, json.into()).await?;

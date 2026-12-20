@@ -1,3 +1,4 @@
+mod base;
 mod chunk;
 mod entries;
 mod error;
@@ -11,9 +12,11 @@ mod reindex;
 mod store;
 mod xdr;
 
+pub use base::build_base;
 pub use chunk::{CHUNK_LEDGERS, ChunkInfo, FileInfo, Files, chunk_of, chunk_path, first_ledger};
 pub use entries::{
-    Entry, account_key, ledger_entries, read_chunk_index, tx_key, write_chunk_index,
+    Entry, Shard, account_key, ledger_entries, read_chunk_index, shard_of, tx_key,
+    write_chunk_index, write_shard,
 };
 pub use error::{Error, Result};
 pub use header::{Header, MAGIC, VERSION};
@@ -22,7 +25,7 @@ pub use lcm::{frame_len, read_file_header, write_file_header};
 pub use ledgers::{
     HeaderEntry, Offset, header_entry, hex, parse_hash, read_hdr, read_idx, write_hdr, write_idx,
 };
-pub use manifest::{Latest, Manifest, after_sealed, next_chunk, write_manifest};
+pub use manifest::{Latest, Level, Manifest, after_sealed, next_chunk, write_manifest};
 pub use pack::{PackOptions, pack_chunk};
 pub use reindex::{Derived, Reindexed, reindex};
 pub use store::open_store;
