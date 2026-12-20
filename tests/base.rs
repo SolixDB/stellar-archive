@@ -4,12 +4,13 @@
 
 use std::path::{Path as FsPath, PathBuf};
 
-use object_store::http::HttpBuilder;
+use futures_util::{StreamExt, stream};
+use object_store::http::{HttpBuilder, HttpStore};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use stellar_archive::{
     ChunkInfo, Entry, FileInfo, Files, Header, Lake, PUBNET_PASSPHRASE, PUBNET_URL, build_base,
-    chunk_path, decode_batch, first_ledger, hex, open_store, read_chunk_index, read_idx, tx_key,
-    write_chunk_index,
+    chunk_of, chunk_path, decode_batch, first_ledger, hex, ledger_sequence, open_store, parse_hash,
+    read_chunk_index, read_idx, tx_key, write_chunk_index,
 };
 use stellar_xdr::{LedgerCloseMeta, TransactionResultPair, TransactionResultResult};
 
@@ -429,21 +430,133 @@ async fn real_chunk_finds_every_transaction() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The published index, through the public URL, against ledgers from the SDF lake.
-/// Run: `cargo test --release --test base published -- --ignored --nocapture`.
-#[tokio::test]
-#[ignore = "live: archive.solixdb.com with a published tx base, and the SDF lake"]
-async fn published_base_finds_real_transactions() {
+/// The public archive, and its manifest's tx `base`: its folder and the chunks it covers.
+async fn published() -> (HttpStore, String, Vec<u32>) {
     let url = "https://archive.solixdb.com/pubnet/v1";
     let archive = HttpBuilder::new().with_url(url).build().unwrap();
-    let lake = Lake::connect(PUBNET_URL, NET).await.unwrap();
     let json = archive.get(&Path::from("manifest.json")).await.unwrap();
     let m: serde_json::Value = serde_json::from_slice(&json.bytes().await.unwrap()).unwrap();
     let base = &m["indexes"]["tx"]["base"];
     let level = base["path"].as_str().expect("no tx base in the manifest");
     assert_eq!(base["shard_bits"], 12);
     let ranges: Vec<[u32; 2]> = serde_json::from_value(base["chunks"].clone()).unwrap();
-    let chunks: Vec<u32> = ranges.iter().flat_map(|r| r[0]..=r[1]).collect();
+    let chunks = ranges.iter().flat_map(|r| r[0]..=r[1]).collect();
+    (archive, level.to_string(), chunks)
+}
+
+/// One ledger from the published chunk files: its `.idx` entry, then that range of the `.lcm`.
+async fn archived_ledger(archive: &HttpStore, ledger: u32) -> LedgerCloseMeta {
+    // 1. Where the ledger is: a 12-byte entry after the header.
+    let chunk = chunk_of(ledger);
+    let idx = Path::from(format!("chunks/{chunk:06}.idx"));
+    let head = archive.get_range(&idx, 0..1024).await.unwrap();
+    let (header, h) = Header::parse(&head, "idx").unwrap();
+    let first = first_ledger(chunk);
+    assert_eq!(header.get("first"), Some(first.to_string().as_str()));
+    let at = h as u64 + 12 * (ledger - first) as u64;
+    let entry = archive.get_range(&idx, at..at + 12).await.unwrap();
+    let offset = u64::from_le_bytes(entry[..8].try_into().unwrap());
+    let len = u32::from_le_bytes(entry[8..].try_into().unwrap()) as u64;
+
+    // 2. The record itself: one ledger, the one asked for.
+    let lcm = Path::from(format!("chunks/{chunk:06}.lcm"));
+    let record = archive.get_range(&lcm, offset..offset + len).await.unwrap();
+    let metas = decode_batch(&record).unwrap().ledger_close_metas;
+    assert_eq!(metas.len(), 1);
+    assert_eq!(ledger_sequence(&metas[0]), ledger);
+    metas[0].clone()
+}
+
+/// docs/format.md "Lookup", every step: the index's candidates, and those that really hold `hash`.
+async fn find(archive: &HttpStore, level: &str, hash: &[u8; 32]) -> (Vec<u32>, Vec<u32>) {
+    let (candidates, _) = lookup(archive, level, tx_key(hash)).await;
+    let mut confirmed = Vec::new();
+    for &ledger in &candidates {
+        if hashes(&archived_ledger(archive, ledger).await).contains(hash) {
+            confirmed.push(ledger);
+        }
+    }
+    (candidates, confirmed)
+}
+
+/// Transactions as Horizon lists them (`/ledgers/{n}/transactions?include_failed=true`, read
+/// 2026-12-20): the first ledger of Protocol 25, the last one of chunk 4127, and two
+/// between. Each: a successful one, a failed one, a fee-bump and the transaction inside it.
+const HORIZON: [(u32, [&str; 4]); 4] = [
+    (
+        60_889_907,
+        [
+            "ecd02e4992f06318f7b8ef1a816dafdc2270be94fc3cb4b46bf70e0fa5721ba5",
+            "82275d460f769fca4f8cb30f78edd2bad810758f6887a9402d091104c43c32d3",
+            "ac38c2a56817d09776a7513d52219e5ce9a67b310df72627ca7e5cd0c9811b32",
+            "d1a92568f1292b2fcb2a5b03d41d4920a5ab28760cbbd293333b4a1dc5aa5549",
+        ],
+    ),
+    (
+        63_000_000,
+        [
+            "dbcdaea52ba7b955dab71510ec3081f04bfc178845c3a3b0c47528a4b044aefe",
+            "9b21911ab5d140fe5afdef4e06edec5b38e718c2eaf0135658f3756fe77a6208",
+            "df0efa2dcf530e44b0143705b0035b1cb37710a6a20cc6de8af4cb8a51320c7b",
+            "279e33dff3b2a09db053298ebed062c67da240f0f6e2f888174dd2824b393567",
+        ],
+    ),
+    (
+        65_473_815,
+        [
+            "d3892d162d3bc1f3c65f3b203543e06f20fb5a551ea7210cadae332134514a40",
+            "52b311b385c66825e0e0b34d358bbb7e5bd0a92d7c2a6eb2e032a1139d81f245",
+            "41ffd050b96bf48ed66aba5b6d61ec62c369ee4e24f0d79a2de3355f2622624b",
+            "1810f4169efaeee7fcbc9f896f7674b94516dd2aac0199f15ad206dd3547f368",
+        ],
+    ),
+    (
+        66_047_999,
+        [
+            "99cd3a61d523b462cbec664f123e7beb2f5f9d5a6dd433bac8722e73048aafaf",
+            "81b5c1b03ea30163ea811488ff4e1eff8188cf929ad9368557fb818819aa09e6",
+            "b164ba5f312569541251f9a5e9624eb6741a4a4dacc3cf482b17c34a80c83c1a",
+            "a7925f1860c7d55c79f69953ad2964572095cacc87c71285c25521e88419ff0b",
+        ],
+    ),
+];
+
+/// From nothing but a hash to its ledger, with public archive files only.
+/// Run: `cargo test --release --test base hash_alone -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "live: archive.solixdb.com with a published tx base"]
+async fn hash_alone_leads_to_its_ledger() {
+    let (archive, level, _) = published().await;
+    let (archive, level) = (&archive, level.as_str());
+    let known = HORIZON
+        .iter()
+        .flat_map(|(ledger, all)| all.map(|hash| (*ledger, parse_hash(hash).unwrap())));
+    let done: Vec<()> = stream::iter(known)
+        .map(|(ledger, hash)| async move {
+            // 1. The hash leads to the ledger Horizon names, and to no other.
+            let (candidates, confirmed) = find(archive, level, &hash).await;
+            assert_eq!(confirmed, [ledger], "tx {}", hex(&hash));
+            println!("{} in {ledger}, candidates {candidates:?}", hex(&hash));
+
+            // 2. Same first 8 bytes, another hash: the index alone can't tell them apart, the
+            //    decoded ledger does.
+            let mut twin = hash;
+            twin[31] ^= 1;
+            assert_eq!(find(archive, level, &twin).await, (candidates, vec![]));
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    assert_eq!(done.len(), 16);
+}
+
+/// The published index, through the public URL, against ledgers from the SDF lake.
+/// Run: `cargo test --release --test base published -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "live: archive.solixdb.com with a published tx base, and the SDF lake"]
+async fn published_base_finds_real_transactions() {
+    let (archive, level, chunks) = published().await;
+    let lake = Lake::connect(PUBNET_URL, NET).await.unwrap();
 
     // 1. 20 ledgers spread over the covered chunks, the first and last ledger included.
     let total = chunks.len() * 16_000;
@@ -460,7 +573,7 @@ async fn published_base_finds_real_transactions() {
         // 2. Five hashes of each.
         let all = hashes(&batch.ledger_close_metas[0]);
         for hash in all.iter().step_by(all.len().div_ceil(5).max(1)) {
-            let (ledgers, blocks) = lookup(&archive, level, tx_key(hash)).await;
+            let (ledgers, blocks) = lookup(&archive, &level, tx_key(hash)).await;
             assert!(ledgers.contains(&ledger), "tx {} in {ledger}", hex(hash));
             looked_up += 1;
             one_block += (blocks == 1) as usize;
@@ -471,6 +584,6 @@ async fn published_base_finds_real_transactions() {
 
     // 3. Made-up hashes find nothing.
     for n in 0..20 {
-        assert!(lookup(&archive, level, mix(n)).await.0.is_empty());
+        assert!(lookup(&archive, &level, mix(n)).await.0.is_empty());
     }
 }
