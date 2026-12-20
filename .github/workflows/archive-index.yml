@@ -1,0 +1,44 @@
+# Started by hand: merges the tx index of every sealed chunk into a new base level, then names it in
+# manifest.json. The manifest is written last, so a failed run changes nothing for readers.
+name: archive-index
+on:
+  workflow_dispatch:
+# One writer of manifest.json at a time; shared with archive-backfill and archive-hourly.
+concurrency:
+  group: archive-writer
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # No secrets in this step: they are only in the step that touches the bucket.
+      - run: cargo build --release --bin stellar-archive
+      - name: Build the tx index
+        env:
+          AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          AWS_REGION: ${{ secrets.B2_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+          BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          for v in AWS_ENDPOINT AWS_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY BUCKET; do
+            [ -n "${!v}" ] || { echo "::error::secret for $v is not set"; exit 1; }
+          done
+          # GNU time gives peak memory; without it, still time the run.
+          timer=(); [ -x /usr/bin/time ] && timer=(/usr/bin/time -v)
+          start=$(date +%s)
+          "${timer[@]}" ./target/release/stellar-archive index --store "s3://$BUCKET" \
+            > manifest.json 2> time.txt || { cat time.txt; exit 1; }
+          secs=$(( $(date +%s) - start ))
+          rss=$(awk -F': ' '/Maximum resident/ {print int($2 / 1024)}' time.txt)
+          {
+            echo "Built in $secs s, peak memory ${rss:-unknown} MB"
+            echo '```json'
+            cat manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
