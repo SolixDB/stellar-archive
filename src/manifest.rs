@@ -103,11 +103,7 @@ pub async fn write_manifest(
             _ => sealed.push([c.chunk, c.chunk]),
         }
     }
-    let f = |c: &ChunkInfo| {
-        let f = &c.files;
-        f.lcm.size + f.idx.size + f.hdr.size + f.txidx.size + f.acctidx.size
-    };
-    let size_bytes = chunks.iter().map(f).sum();
+    let chunk_bytes: u64 = chunks.iter().map(|c| c.files.size()).sum();
 
     // 4. Close time of the newest ledger: last entry of the top chunk's .hdr, bound to its .lcm.
     let hdr = store
@@ -132,6 +128,7 @@ pub async fn write_manifest(
         Err(e) => return Err(e.into()),
     };
 
+    let size_bytes = chunk_bytes + index_bytes(store, network_dir, &indexes).await?;
     let manifest = Manifest {
         format: "solixdb-archive".into(),
         version: "1.0".into(),
@@ -178,4 +175,21 @@ pub async fn next_chunk(
     // 3. Whole in the lake = its last ledger is there.
     let last = first_ledger(next) + CHUNK_LEDGERS - 1;
     Ok(lake.fetch(last).await?.map(|_| next))
+}
+
+/// Bytes stored in the current generation of every index level. Older generations don't count.
+pub(crate) async fn index_bytes(
+    store: &dyn ObjectStore,
+    network_dir: &str,
+    indexes: &BTreeMap<String, BTreeMap<String, Level>>,
+) -> Result<u64> {
+    let mut total = 0;
+    for level in indexes.values().flat_map(|levels| levels.values()) {
+        let folder = Path::from(format!("{network_dir}/v1/{}", level.path));
+        total += store
+            .list(Some(&folder))
+            .try_fold(0, |sum, file| async move { Ok(sum + file.size) })
+            .await?;
+    }
+    Ok(total)
 }

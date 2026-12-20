@@ -137,7 +137,7 @@ async fn empty_store_is_an_error() {
 }
 
 /// Sealing a chunk rewrites the manifest from the chunk files: the published indexes must survive
-/// it, still naming only the chunks they cover.
+/// it, still naming only the chunks they cover, and count in `size_bytes`.
 #[tokio::test]
 async fn indexes_survive_a_new_chunk() {
     let dir = temp_dir("indexes");
@@ -154,6 +154,16 @@ async fn indexes_survive_a_new_chunk() {
     let mut published = read();
     published["indexes"] = indexes.clone();
     std::fs::write(manifest_file(&dir), published.to_string()).unwrap();
+    // Its files, and an older generation's: no reader is sent there, so it doesn't count.
+    for (path, size) in [
+        ("g000002/000", 500),
+        ("g000002/001", 70),
+        ("g000001/000", 9),
+    ] {
+        let p = dir.join(format!("pubnet/v1/txidx/base/{path}.idx"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![0u8; size]).unwrap();
+    }
 
     // 2. Chunk 4 is sealed.
     fake_chunk(&dir, 4, None);
@@ -161,5 +171,6 @@ async fn indexes_survive_a_new_chunk() {
     let after = read();
     assert_eq!(after["sealed"], serde_json::json!([[3, 4]]));
     assert_eq!(after["indexes"], indexes);
+    assert_eq!(after["size_bytes"], 2 * 1113 + 570);
     let _ = std::fs::remove_dir_all(&dir);
 }

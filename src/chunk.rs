@@ -40,6 +40,16 @@ pub struct Files {
     pub acctidx: FileInfo,
 }
 
+impl Files {
+    /// Bytes of all five files.
+    pub fn size(&self) -> u64 {
+        [&self.lcm, &self.idx, &self.hdr, &self.txidx, &self.acctidx]
+            .iter()
+            .map(|f| f.size)
+            .sum()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
     pub size: u64,

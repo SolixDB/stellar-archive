@@ -9,7 +9,7 @@ use crate::chunk::{ChunkInfo, chunk_path};
 use crate::entries::{BLOCK, ENTRY, EXTRACT, Entry, Shard, parse_entries, shard_of, write_shard};
 use crate::error::Result;
 use crate::header::{Header, format_err};
-use crate::manifest::{Level, Manifest};
+use crate::manifest::{Level, Manifest, index_bytes};
 
 const KIND: &str = "tx-ledger";
 const FILE: &str = "txidx";
@@ -32,6 +32,8 @@ struct Source {
     body: usize,
     /// First entry of each block.
     fence: Vec<Entry>,
+    /// Bytes of all the chunk's files, for the manifest's `size_bytes`.
+    chunk_bytes: u64,
 }
 
 /// Merges the `.txidx` of every sealed chunk into a new `base` level and publishes it in the
@@ -120,6 +122,8 @@ pub async fn build_base(
     };
     let tx = manifest.indexes.entry("tx".into()).or_default();
     tx.insert("base".into(), base);
+    let chunk_bytes: u64 = sources.iter().map(|s| s.chunk_bytes).sum();
+    manifest.size_bytes = chunk_bytes + index_bytes(store, network_dir, &manifest.indexes).await?;
     let json = serde_json::to_vec_pretty(&manifest).expect("Manifest serializes");
     store.put(&manifest_path, json.into()).await?;
     Ok(manifest)
@@ -189,6 +193,7 @@ async fn open_source(
         count,
         body,
         fence,
+        chunk_bytes: info.files.size(),
     })
 }
 

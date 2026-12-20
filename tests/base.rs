@@ -242,6 +242,22 @@ async fn lookups_find_every_key_and_nothing_else() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Bytes of the three fake chunks' files: the real `.txidx`, and 1 byte for each of the other four.
+fn chunk_bytes(dir: &FsPath) -> u64 {
+    let txidx = |id| dir.join(chunk_path("pubnet", id, "txidx"));
+    [3, 4, 9]
+        .map(|id| std::fs::metadata(txidx(id)).unwrap().len() + 4)
+        .iter()
+        .sum()
+}
+
+fn folder_bytes(dir: &FsPath, level_path: &str) -> u64 {
+    std::fs::read_dir(dir.join("pubnet/v1").join(level_path))
+        .unwrap()
+        .map(|f| f.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
 #[tokio::test]
 async fn manifest_names_the_level_and_what_it_covers() {
     let dir = temp_dir("manifest");
@@ -261,7 +277,9 @@ async fn manifest_names_the_level_and_what_it_covers() {
     );
     assert_eq!(serde_json::to_value(&returned).unwrap(), after);
 
-    // 2. Nothing else moved, except updated_at.
+    // 2. size_bytes = the chunks' files + the new level. Nothing else moved, except updated_at.
+    let total = chunk_bytes(&dir) + folder_bytes(&dir, "txidx/base/g000004");
+    assert_eq!(after["size_bytes"], total);
     for field in [
         "format",
         "version",
@@ -274,11 +292,13 @@ async fn manifest_names_the_level_and_what_it_covers() {
         assert_eq!(after[field], before[field], "{field}");
     }
 
-    // 3. Again: a new folder; the old one stays for readers that hold the old manifest.
+    // 3. Again: a new folder; the old one stays for readers that hold the old manifest, uncounted.
     run(&dir).await.unwrap();
     let again = manifest(&dir);
     assert_eq!(again["indexes"]["tx"]["base"]["path"], "txidx/base/g000005");
     assert!(dir.join("pubnet/v1/txidx/base/g000004/fff.idx").exists());
+    let total = chunk_bytes(&dir) + folder_bytes(&dir, "txidx/base/g000005");
+    assert_eq!(again["size_bytes"], total);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
