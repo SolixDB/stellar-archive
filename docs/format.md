@@ -344,7 +344,7 @@ Data objects (`.lcm`) â†’ small objects (`.idx`, `.hdr`, `.txidx`, `.acctidx`) â
 |---|---|---|
 | `archive-hourly` | Every hour (cron) | Seal any finished chunk (merge its entries into `recent`), write one tail file, rebuild `tail`, abort stale multipart uploads, write the manifest |
 | `archive-backfill` | By hand, with a chunk range | Matrix of `pack --chunk N` jobs in parallel; a final job adds the chunks to the manifest in one write |
-| `archive-index` | By hand | Merges the `.txidx` files of every sealed chunk into a new tx `base`, on one runner, 1/16 of the key range at a time; then writes the manifest |
+| `archive-index` | By hand, for one index | Merges the `.txidx` or `.acctidx` files of every sealed chunk into a new `base` of that index, on one runner, 1/16 of the key range at a time; then writes the manifest |
 | `archive-monthly` | Monthly | Merge `recent` into a new `base` (shards in parallel); empty `recent`; write the manifest |
 | `archive-verify` | Weekly | Read random chunks back through the public URL: sha256, hash chain, chunk-end hashes against Stellar's history-archive checkpoints |
 

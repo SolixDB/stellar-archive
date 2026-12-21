@@ -12,7 +12,7 @@ mod reindex;
 mod store;
 mod xdr;
 
-pub use base::build_base;
+pub use base::{Index, build_base};
 pub use chunk::{CHUNK_LEDGERS, ChunkInfo, FileInfo, Files, chunk_of, chunk_path, first_ledger};
 pub use entries::{
     Entry, Shard, account_key, ledger_entries, read_chunk_index, shard_of, tx_key,

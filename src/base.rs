@@ -11,8 +11,6 @@ use crate::error::Result;
 use crate::header::{Header, format_err};
 use crate::manifest::{Level, Manifest, index_bytes};
 
-const KIND: &str = "tx-ledger";
-const FILE: &str = "txidx";
 const SHARD_BITS: u32 = 12;
 /// 16 passes over the key range: one pass holds 1/16 of all entries in memory.
 const PASS_BITS: u32 = 4;
@@ -22,7 +20,24 @@ const HEAD: u64 = 1024;
 const READS: usize = 32;
 const WRITES: usize = 16;
 
-/// One chunk's `.txidx`, checked and ready for ranged reads.
+/// The two lookup indexes: same files and same merge, different entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Index {
+    Tx,
+    Account,
+}
+
+impl Index {
+    /// Its name in the manifest, its `kind`, and its folder (also the chunk files' extension).
+    fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Index::Tx => ("tx", "tx-ledger", "txidx"),
+            Index::Account => ("account", "account-ledger", "acctidx"),
+        }
+    }
+}
+
+/// One chunk's `.txidx` or `.acctidx`, checked and ready for ranged reads.
 struct Source {
     path: Path,
     first: u32,
@@ -36,13 +51,16 @@ struct Source {
     chunk_bytes: u64,
 }
 
-/// Merges the `.txidx` of every sealed chunk into a new `base` level and publishes it in the
+/// Merges every sealed chunk's entries of one index into a new `base` level and publishes it in the
 /// manifest. Any error: the manifest stays as it was.
 pub async fn build_base(
     store: &dyn ObjectStore,
     network_dir: &str,
     network: &str,
+    index: Index,
 ) -> Result<Manifest> {
+    let (name, kind, ext) = index.names();
+
     // 1. The manifest: what is sealed, and the generation that will publish this level.
     let manifest_path = Path::from(format!("{network_dir}/v1/manifest.json"));
     let mut manifest = read_manifest(store, &manifest_path).await?;
@@ -50,13 +68,13 @@ pub async fn build_base(
         return Err(format_err("manifest", "no sealed chunks".into()));
     }
     let generation = manifest.generation + 1;
-    let level = format!("txidx/base/g{generation:06}");
+    let level = format!("{ext}/base/g{generation:06}");
     let folder = format!("{network_dir}/v1/{level}");
 
     // 2. Every chunk's index, checked against its {id}.json.
     let ids = manifest.sealed.iter().flat_map(|r| r[0]..=r[1]);
     let sources: Vec<Source> = stream::iter(ids)
-        .map(|id| open_source(store, network_dir, network, id))
+        .map(|id| open_source(store, network_dir, network, index, id))
         .buffered(READS)
         .try_collect()
         .await?;
@@ -76,7 +94,7 @@ pub async fn build_base(
                         shard,
                         shard_bits: SHARD_BITS,
                     };
-                    let bytes = write_shard(KIND, network, &id, Some(PACKER), &mut entries);
+                    let bytes = write_shard(kind, network, &id, Some(PACKER), &mut entries);
                     let size = bytes.len() as u64;
                     store.put(&path, bytes.into()).await?;
                     Ok::<_, crate::Error>((path, size, entries.len()))
@@ -120,8 +138,8 @@ pub async fn build_base(
         shard_bits: SHARD_BITS,
         chunks: manifest.sealed.clone(),
     };
-    let tx = manifest.indexes.entry("tx".into()).or_default();
-    tx.insert("base".into(), base);
+    let levels = manifest.indexes.entry(name.into()).or_default();
+    levels.insert("base".into(), base);
     let chunk_bytes: u64 = sources.iter().map(|s| s.chunk_bytes).sum();
     manifest.size_bytes = chunk_bytes + index_bytes(store, network_dir, &manifest.indexes).await?;
     let json = serde_json::to_vec_pretty(&manifest).expect("Manifest serializes");
@@ -134,25 +152,32 @@ async fn read_manifest(store: &dyn ObjectStore, path: &Path) -> Result<Manifest>
     serde_json::from_slice(&bytes).map_err(|e| format_err("manifest", e.to_string()))
 }
 
-/// Checks a chunk's `.txidx` header and size, and reads its fence table.
+/// Checks a chunk index file's header and size, and reads its fence table.
 async fn open_source(
     store: &dyn ObjectStore,
     network_dir: &str,
     network: &str,
+    index: Index,
     chunk: u32,
 ) -> Result<Source> {
+    let (_, kind, ext) = index.names();
+
     // 1. {id}.json: which .lcm the index must come from, and how big the index is.
     let json = Path::from(chunk_path(network_dir, chunk, "json"));
     let json = store.get(&json).await?.bytes().await?;
     let info: ChunkInfo = serde_json::from_slice(&json)
         .map_err(|e| format_err("json", format!("chunk {chunk}: {e}")))?;
+    let file = match index {
+        Index::Tx => &info.files.txidx,
+        Index::Account => &info.files.acctidx,
+    };
 
     // 2. The header: the right kind, network, rules, chunk and data.
-    let path = Path::from(chunk_path(network_dir, chunk, "txidx"));
+    let path = Path::from(chunk_path(network_dir, chunk, ext));
     let head = store.get_range(&path, 0..HEAD).await?;
-    let (header, h) = Header::parse(&head, FILE)?;
+    let (header, h) = Header::parse(&head, ext)?;
     for (key, want) in [
-        ("kind", KIND),
+        ("kind", kind),
         ("network", network),
         ("extract", EXTRACT),
         ("level", "chunk"),
@@ -160,21 +185,21 @@ async fn open_source(
         ("first", &info.first.to_string()),
         ("data_sha256", &info.files.lcm.sha256),
     ] {
-        header.expect(key, want, FILE)?;
+        header.expect(key, want, ext)?;
     }
 
     // 3. The size must match count exactly.
     let count: usize = header
         .get("count")
         .and_then(|c| c.parse().ok())
-        .ok_or_else(|| format_err(FILE, "missing or bad `count`".into()))?;
+        .ok_or_else(|| format_err(ext, "missing or bad `count`".into()))?;
     let size = count
         .checked_add(count.div_ceil(BLOCK))
         .and_then(|n| n.checked_mul(ENTRY))
         .and_then(|n| n.checked_add(h));
-    if size.map(|n| n as u64) != Some(info.files.txidx.size) {
+    if size.map(|n| n as u64) != Some(file.size) {
         return Err(format_err(
-            FILE,
+            ext,
             format!("chunk {chunk}: {count} entries don't give the size in its .json"),
         ));
     }
@@ -237,7 +262,7 @@ async fn read_pass(store: &dyn ObjectStore, s: &Source, pass: u32) -> Result<Vec
         .find(|e| !(s.first..=s.last).contains(&e.ledger))
     {
         return Err(format_err(
-            FILE,
+            "chunk index file",
             format!("{}: ledger {} is outside the chunk", s.path, e.ledger),
         ));
     }
@@ -254,7 +279,7 @@ async fn read_entries(
     let bytes = store.get_range(path, start as u64..end as u64).await?;
     if bytes.len() != end - start {
         return Err(format_err(
-            FILE,
+            "chunk index file",
             format!("{path}: shorter than its header says"),
         ));
     }

@@ -1,4 +1,5 @@
-//! The tx index `base` level: every chunk's entries merged into 4,096 shards, then the manifest.
+//! The lookup indexes' `base` level: every chunk's entries merged into 4,096 shards, then the
+//! manifest.
 //! Lookups here follow docs/format.md ("Lookup") on their own, with ranged reads only.
 //! Offline: `cargo test --test base`. Ignored ones say what they need.
 
@@ -8,9 +9,10 @@ use futures_util::{StreamExt, stream};
 use object_store::http::{HttpBuilder, HttpStore};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use stellar_archive::{
-    ChunkInfo, Entry, FileInfo, Files, Header, Lake, PUBNET_PASSPHRASE, PUBNET_URL, build_base,
-    chunk_of, chunk_path, decode_batch, first_ledger, hex, ledger_sequence, open_store, parse_hash,
-    read_chunk_index, read_idx, tx_key, write_chunk_index,
+    ChunkInfo, Entry, FileInfo, Files, Header, Index, Lake, PUBNET_PASSPHRASE, PUBNET_URL,
+    account_key, build_base, chunk_of, chunk_path, decode_batch, first_ledger, hex, ledger_entries,
+    ledger_sequence, network_id, open_store, parse_hash, read_chunk_index, read_idx, tx_key,
+    write_chunk_index,
 };
 use stellar_xdr::{LedgerCloseMeta, TransactionResultPair, TransactionResultResult};
 
@@ -41,10 +43,26 @@ fn mix(n: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Writes chunk `id`'s `.json` and `.txidx` (the base reads nothing else).
+/// What the fake chunks' account index holds: the tx entries under other keys, so reading the wrong
+/// file shows.
+fn account_entries(tx: &[Entry]) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = tx
+        .iter()
+        .map(|e| Entry {
+            key: !e.key,
+            ledger: e.ledger,
+        })
+        .collect();
+    entries.sort_unstable();
+    entries
+}
+
+/// Writes chunk `id`'s `.json`, `.txidx` and `.acctidx` (the base reads nothing else).
 fn fake_chunk(dir: &FsPath, id: u32, entries: &mut Vec<Entry>) {
     let first = first_ledger(id);
     let txidx = write_chunk_index("tx-ledger", NET, first, &SHA, None, entries);
+    let mut accounts = account_entries(entries);
+    let acctidx = write_chunk_index("account-ledger", NET, first, &SHA, None, &mut accounts);
     let file = |size: usize| FileInfo {
         size: size as u64,
         sha256: hex(&SHA),
@@ -61,12 +79,13 @@ fn fake_chunk(dir: &FsPath, id: u32, entries: &mut Vec<Entry>) {
             idx: file(1),
             hdr: file(1),
             txidx: file(txidx.len()),
-            acctidx: file(1),
+            acctidx: file(acctidx.len()),
         },
         packer: "test".into(),
         packed_at: "2026-12-20T00:00:00Z".into(),
     };
     write(dir, &chunk_path("pubnet", id, "txidx"), &txidx);
+    write(dir, &chunk_path("pubnet", id, "acctidx"), &acctidx);
     let json = serde_json::to_vec(&info).unwrap();
     write(dir, &chunk_path("pubnet", id, "json"), &json);
 }
@@ -82,7 +101,7 @@ fn fake_manifest(dir: &FsPath, sealed: &[[u32; 2]]) {
     write(dir, "pubnet/v1/manifest.json", &json);
 }
 
-/// Chunks 3, 4 and 9 (a gap, as in a backfill); returns every entry, sorted.
+/// Chunks 3, 4 and 9 (a gap, as in a backfill); returns every tx entry, sorted.
 fn fake_archive(dir: &FsPath) -> Vec<Entry> {
     let mut all = Vec::new();
     for id in [3u32, 4, 9] {
@@ -131,9 +150,9 @@ fn fake_archive(dir: &FsPath) -> Vec<Entry> {
     all
 }
 
-async fn run(dir: &FsPath) -> stellar_archive::Result<stellar_archive::Manifest> {
+async fn run(dir: &FsPath, index: Index) -> stellar_archive::Result<stellar_archive::Manifest> {
     let store = open_store(dir.to_str().unwrap()).unwrap();
-    build_base(store.as_ref(), "pubnet", NET).await
+    build_base(store.as_ref(), "pubnet", NET, index).await
 }
 
 fn manifest(dir: &FsPath) -> serde_json::Value {
@@ -152,14 +171,14 @@ fn parse_entries(bytes: &[u8]) -> Vec<Entry> {
 }
 
 /// Every entry of a level in shard order; checks each shard's name, header and key range.
-fn read_level(dir: &FsPath, level_path: &str, generation: &str) -> Vec<Entry> {
+fn read_level(dir: &FsPath, level_path: &str, generation: &str, kind: &str) -> Vec<Entry> {
     let folder = dir.join("pubnet/v1").join(level_path);
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4096);
     let mut all = Vec::new();
     for shard in 0..4096u64 {
         let file = std::fs::read(folder.join(format!("{shard:03x}.idx"))).unwrap();
         let (header, h) = Header::parse(&file, "shard").unwrap();
-        assert_eq!(header.get("kind"), Some("tx-ledger"));
+        assert_eq!(header.get("kind"), Some(kind));
         assert_eq!(header.get("network"), Some(NET));
         assert_eq!(header.get("level"), Some("base"));
         assert_eq!(header.get("generation"), Some(generation));
@@ -207,9 +226,12 @@ async fn lookup(store: &dyn ObjectStore, level: &str, key: u64) -> (Vec<u32>, us
 async fn every_entry_lands_once_in_its_shard() {
     let dir = temp_dir("merge");
     let all = fake_archive(&dir);
-    run(&dir).await.unwrap();
-    // Shards are in key order, so the level read end to end is the one sorted list.
-    assert!(read_level(&dir, "txidx/base/g000004", "4") == all);
+    // Shards are in key order, so a level read end to end is the one sorted list.
+    run(&dir, Index::Tx).await.unwrap();
+    assert!(read_level(&dir, "txidx/base/g000004", "4", "tx-ledger") == all);
+    run(&dir, Index::Account).await.unwrap();
+    let accounts = read_level(&dir, "acctidx/base/g000005", "5", "account-ledger");
+    assert!(accounts == account_entries(&all));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -217,7 +239,7 @@ async fn every_entry_lands_once_in_its_shard() {
 async fn lookups_find_every_key_and_nothing_else() {
     let dir = temp_dir("lookup");
     let all = fake_archive(&dir);
-    run(&dir).await.unwrap();
+    run(&dir, Index::Tx).await.unwrap();
     let store = open_store(dir.to_str().unwrap()).unwrap();
     let level = "pubnet/v1/txidx/base/g000004";
 
@@ -243,11 +265,15 @@ async fn lookups_find_every_key_and_nothing_else() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Bytes of the three fake chunks' files: the real `.txidx`, and 1 byte for each of the other four.
+/// Bytes of the three fake chunks' files: the real `.txidx`, the real `.acctidx`, and 1 byte for each of
+/// the other three.
 fn chunk_bytes(dir: &FsPath) -> u64 {
-    let txidx = |id| dir.join(chunk_path("pubnet", id, "txidx"));
+    let size = |id, ext| {
+        let path = dir.join(chunk_path("pubnet", id, ext));
+        std::fs::metadata(path).unwrap().len()
+    };
     [3, 4, 9]
-        .map(|id| std::fs::metadata(txidx(id)).unwrap().len() + 4)
+        .map(|id| size(id, "txidx") + size(id, "acctidx") + 3)
         .iter()
         .sum()
 }
@@ -264,7 +290,7 @@ async fn manifest_names_the_level_and_what_it_covers() {
     let dir = temp_dir("manifest");
     fake_archive(&dir);
     let before = manifest(&dir);
-    let returned = run(&dir).await.unwrap();
+    let returned = run(&dir, Index::Tx).await.unwrap();
     let after = manifest(&dir);
 
     // 1. The new level, under the generation that publishes it.
@@ -294,23 +320,35 @@ async fn manifest_names_the_level_and_what_it_covers() {
     }
 
     // 3. Again: a new folder; the old one stays for readers that hold the old manifest, uncounted.
-    run(&dir).await.unwrap();
+    run(&dir, Index::Tx).await.unwrap();
     let again = manifest(&dir);
     assert_eq!(again["indexes"]["tx"]["base"]["path"], "txidx/base/g000005");
     assert!(dir.join("pubnet/v1/txidx/base/g000004/fff.idx").exists());
     let total = chunk_bytes(&dir) + folder_bytes(&dir, "txidx/base/g000005");
     assert_eq!(again["size_bytes"], total);
+
+    // 4. The other index: its own entry next to the first, which stays; both count.
+    run(&dir, Index::Account).await.unwrap();
+    let both = manifest(&dir);
+    assert_eq!(both["generation"], 6);
+    assert_eq!(both["indexes"]["tx"], again["indexes"]["tx"]);
+    let level = serde_json::json!({ "base": {
+        "path": "acctidx/base/g000006", "shard_bits": 12, "chunks": [[3, 4], [9, 9]]
+    } });
+    assert_eq!(both["indexes"]["account"], level);
+    let total = total + folder_bytes(&dir, "acctidx/base/g000006");
+    assert_eq!(both["size_bytes"], total);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Damages the fake archive, then expects an error and an untouched manifest.
-async fn fails_cleanly(name: &str, damage: impl Fn(&FsPath)) {
+async fn fails_cleanly(name: &str, index: Index, damage: impl Fn(&FsPath)) {
     let dir = temp_dir(name);
     fake_archive(&dir);
     damage(&dir);
     let manifest = dir.join("pubnet/v1/manifest.json");
     let before = std::fs::read(&manifest).ok();
-    assert!(run(&dir).await.is_err(), "{name}: no error");
+    assert!(run(&dir, index).await.is_err(), "{name}: no error");
     assert_eq!(std::fs::read(&manifest).ok(), before, "{name}: manifest");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -319,29 +357,29 @@ async fn fails_cleanly(name: &str, damage: impl Fn(&FsPath)) {
 async fn a_bad_source_changes_nothing() {
     let txidx = |dir: &FsPath, id| dir.join(chunk_path("pubnet", id, "txidx"));
 
-    fails_cleanly("no-manifest", |dir| {
+    fails_cleanly("no-manifest", Index::Tx, |dir| {
         std::fs::remove_file(dir.join("pubnet/v1/manifest.json")).unwrap()
     })
     .await;
-    fails_cleanly("nothing-sealed", |dir| fake_manifest(dir, &[])).await;
-    fails_cleanly("missing-file", |dir| {
+    fails_cleanly("nothing-sealed", Index::Tx, |dir| fake_manifest(dir, &[])).await;
+    fails_cleanly("missing-file", Index::Tx, |dir| {
         std::fs::remove_file(txidx(dir, 4)).unwrap()
     })
     .await;
-    fails_cleanly("short-file", |dir| {
+    fails_cleanly("short-file", Index::Tx, |dir| {
         let bytes = std::fs::read(txidx(dir, 4)).unwrap();
         std::fs::write(txidx(dir, 4), &bytes[..bytes.len() - 12]).unwrap()
     })
     .await;
     // Chunk 3's index under chunk 4's name.
-    fails_cleanly("wrong-chunk", |dir| {
+    fails_cleanly("wrong-chunk", Index::Tx, |dir| {
         std::fs::copy(txidx(dir, 3), txidx(dir, 4))
             .map(drop)
             .unwrap()
     })
     .await;
     // An index built from another .lcm than the one {id}.json lists.
-    fails_cleanly("wrong-data", |dir| {
+    fails_cleanly("wrong-data", Index::Tx, |dir| {
         let first = first_ledger(4);
         let bytes = std::fs::read(txidx(dir, 4)).unwrap();
         let mut entries = read_chunk_index(&bytes, "tx-ledger", NET, first, None).unwrap();
@@ -349,8 +387,18 @@ async fn a_bad_source_changes_nothing() {
         std::fs::write(txidx(dir, 4), other).unwrap()
     })
     .await;
+    // The account index reads its own files.
+    fails_cleanly("missing-acctidx", Index::Account, |dir| {
+        std::fs::remove_file(dir.join(chunk_path("pubnet", 4, "acctidx"))).unwrap()
+    })
+    .await;
+    fails_cleanly("tx-as-account", Index::Account, |dir| {
+        let acctidx = dir.join(chunk_path("pubnet", 4, "acctidx"));
+        std::fs::copy(txidx(dir, 4), acctidx).map(drop).unwrap()
+    })
+    .await;
     // The account index where the tx index should be, at the size {id}.json lists: only its kind is wrong.
-    fails_cleanly("wrong-kind", |dir| {
+    fails_cleanly("wrong-kind", Index::Tx, |dir| {
         let first = first_ledger(4);
         let bytes = std::fs::read(txidx(dir, 4)).unwrap();
         let mut entries = read_chunk_index(&bytes, "tx-ledger", NET, first, None).unwrap();
@@ -362,6 +410,100 @@ async fn a_bad_source_changes_nothing() {
         std::fs::write(txidx(dir, 4), other).unwrap()
     })
     .await;
+}
+
+/// docs/format.md "Lookup", step 3: up to `limit` ledgers of `key` before ledger `before`, newest
+/// first, and how many blocks were read.
+async fn page(
+    store: &dyn ObjectStore,
+    level: &str,
+    key: u64,
+    before: u32,
+    limit: usize,
+) -> (Vec<u32>, usize) {
+    // 1. Shard, header and fence table, as for a transaction.
+    let path = Path::from(format!("{level}/{:03x}.idx", key >> 52));
+    let head = store.get_range(&path, 0..1024).await.unwrap();
+    let (header, h) = Header::parse(&head, "shard").unwrap();
+    let count: usize = header.get("count").unwrap().parse().unwrap();
+    if count == 0 {
+        return (Vec::new(), 0);
+    }
+    let body = h + 12 * count.div_ceil(1024);
+    let range = |from: usize, to: usize| from as u64..to as u64;
+    let fence = parse_entries(&store.get_range(&path, range(h, body)).await.unwrap());
+
+    // 2. From the block holding the last entry below (key, before), backwards, until the page is
+    //    full or a block starts below the key.
+    let end = Entry {
+        key,
+        ledger: before,
+    };
+    let mut block = fence.partition_point(|f| *f < end);
+    let (mut ledgers, mut blocks) = (Vec::new(), 0);
+    while block > 0 && ledgers.len() < limit {
+        block -= 1;
+        blocks += 1;
+        let bytes = range(
+            body + 12 * 1024 * block,
+            body + 12 * count.min(1024 * (block + 1)),
+        );
+        let entries = parse_entries(&store.get_range(&path, bytes).await.unwrap());
+        let found = entries.iter().rev().filter(|e| e.key == key && **e < end);
+        ledgers.extend(found.map(|e| e.ledger));
+        if fence[block].key < key {
+            break;
+        }
+    }
+    ledgers.truncate(limit);
+    (ledgers, blocks)
+}
+
+/// Every page of `key`'s history before `before`, joined: newest first.
+async fn history(store: &dyn ObjectStore, level: &str, key: u64, before: u32) -> Vec<u32> {
+    let (mut all, mut before) = (Vec::new(), before);
+    loop {
+        let (ledgers, _) = page(store, level, key, before, 50).await;
+        let Some(last) = ledgers.last() else {
+            return all;
+        };
+        before = *last;
+        all.extend(ledgers);
+    }
+}
+
+#[tokio::test]
+async fn account_history_pages_newest_first() {
+    let dir = temp_dir("pages");
+    fake_archive(&dir);
+    run(&dir, Index::Account).await.unwrap();
+    let store = open_store(dir.to_str().unwrap()).unwrap();
+    let (store, level) = (store.as_ref(), "pubnet/v1/acctidx/base/g000004");
+
+    // 1. A busy account: 3,000 ledgers over several blocks, every page joined.
+    let busy: Vec<u32> = (0..3000).rev().map(|i| first_ledger(9) + i).collect();
+    assert!(history(store, level, !LONG_KEY, u32::MAX).await == busy);
+
+    // 2. "Before ledger X" starts right below X, and reads one or two blocks, not the whole run.
+    let (ledgers, blocks) = page(store, level, !LONG_KEY, first_ledger(9) + 1500, 50).await;
+    assert_eq!(ledgers, busy[1500..1550]);
+    assert!(blocks <= 2, "{blocks} blocks");
+    let (none, _) = page(store, level, !LONG_KEY, first_ledger(9), 50).await;
+    assert!(none.is_empty(), "nothing before its first ledger");
+
+    // 3. A quiet account across two chunks, newest first; the first and last keys; an unknown one.
+    let quiet = history(store, level, !SHARED_KEY, u32::MAX).await;
+    assert_eq!(quiet, [first_ledger(4) + 77, first_ledger(3) + 77]);
+    let ends = [9, 4, 3].map(first_ledger);
+    assert_eq!(history(store, level, u64::MAX, u32::MAX).await, ends);
+    let ends = ends.map(|first| first + 15_999);
+    assert_eq!(history(store, level, 0, u32::MAX).await, ends);
+    assert!(
+        history(store, level, mix(1_000_000), u32::MAX)
+            .await
+            .is_empty()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every transaction hash of a ledger, read from its results here; a fee-bump's inner one too.
@@ -398,14 +540,14 @@ async fn real_chunk_finds_every_transaction() {
     }
     fake_manifest(&dir, &[[4092, 4092]]);
     let start = std::time::Instant::now();
-    run(&dir).await.unwrap();
+    run(&dir, Index::Tx).await.unwrap();
     println!("built in {:.1?}", start.elapsed());
 
     // 2. The level holds exactly the chunk's entries.
     let first = first_ledger(4092);
     let txidx = std::fs::read(chunk("txidx")).unwrap();
     let entries = read_chunk_index(&txidx, "tx-ledger", NET, first, None).unwrap();
-    assert!(read_level(&dir, "txidx/base/g000004", "4") == entries);
+    assert!(read_level(&dir, "txidx/base/g000004", "4", "tx-ledger") == entries);
 
     // 3. Every hash of 100 ledgers spread over the chunk, from the .lcm itself.
     let store = open_store(dir.to_str().unwrap()).unwrap();
@@ -430,14 +572,15 @@ async fn real_chunk_finds_every_transaction() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The public archive, and its manifest's tx `base`: its folder and the chunks it covers.
-async fn published() -> (HttpStore, String, Vec<u32>) {
+/// The public archive, and the `base` of one index (`tx`, `account`) in its manifest: its folder and
+/// the chunks it covers.
+async fn published(index: &str) -> (HttpStore, String, Vec<u32>) {
     let url = "https://archive.solixdb.com/pubnet/v1";
     let archive = HttpBuilder::new().with_url(url).build().unwrap();
     let json = archive.get(&Path::from("manifest.json")).await.unwrap();
     let m: serde_json::Value = serde_json::from_slice(&json.bytes().await.unwrap()).unwrap();
-    let base = &m["indexes"]["tx"]["base"];
-    let level = base["path"].as_str().expect("no tx base in the manifest");
+    let base = &m["indexes"][index]["base"];
+    let level = base["path"].as_str().expect("no such base in the manifest");
     assert_eq!(base["shard_bits"], 12);
     let ranges: Vec<[u32; 2]> = serde_json::from_value(base["chunks"].clone()).unwrap();
     let chunks = ranges.iter().flat_map(|r| r[0]..=r[1]).collect();
@@ -526,7 +669,7 @@ const HORIZON: [(u32, [&str; 4]); 4] = [
 #[tokio::test]
 #[ignore = "live: archive.solixdb.com with a published tx base"]
 async fn hash_alone_leads_to_its_ledger() {
-    let (archive, level, _) = published().await;
+    let (archive, level, _) = published("tx").await;
     let (archive, level) = (&archive, level.as_str());
     let known = HORIZON
         .iter()
@@ -550,12 +693,62 @@ async fn hash_alone_leads_to_its_ledger() {
     assert_eq!(done.len(), 16);
 }
 
+/// Accounts and every ledger from 60880000 to 66047999 with a transaction of theirs, as Horizon lists
+/// them (`/accounts/{id}/transactions?include_failed=true`, read 2026-12-20).
+#[rustfmt::skip]
+const HORIZON_ACCOUNTS: [(&str, &[u32]); 2] = [
+    ("GAPSCBMOSQLJXFGL3A3ZJZGSSVOFZECZDE3KKIL3JEW6R2CO34MTZU62", &[60_951_152, 60_951_153, 60_951_154, 60_994_229, 60_994_230, 60_994_232, 60_995_294, 60_995_295, 60_995_297, 61_044_466, 61_044_467, 61_044_468, 61_044_616, 61_044_617, 61_044_618, 61_048_886, 61_048_887, 61_048_889, 61_213_073, 61_213_074, 61_213_075, 61_395_127, 61_395_128, 61_395_129, 61_499_554, 61_499_555, 61_499_556, 61_500_000, 61_500_001, 61_500_002, 61_602_746, 61_602_747, 61_602_748, 61_602_779, 61_602_780, 61_602_781]),
+    ("GCNXTD5B66KI676TEOBOVYZ7NSREQ2ZWLUJBNRW25V676UQAI6T53LGC", &[62_135_785, 62_147_705, 62_174_557, 62_189_649, 62_206_035, 62_221_258, 62_237_364, 62_254_365, 62_284_787, 62_609_633, 62_639_794, 62_657_696, 62_686_575, 62_698_951, 62_718_293, 62_731_639, 62_753_070, 62_768_687, 62_800_399, 62_811_509, 62_914_588, 62_914_700, 62_938_361, 62_938_484, 62_944_523, 62_944_534, 62_955_428, 62_959_040, 62_976_586, 62_976_702, 62_999_929, 63_000_000, 63_013_376, 63_013_387, 63_033_067, 63_033_090, 63_060_505, 63_075_777, 63_098_509, 63_121_917, 63_227_872, 63_241_259, 63_252_546, 63_267_655, 63_280_470, 63_294_404, 63_314_388, 63_329_626, 63_340_638, 63_348_605, 63_376_636, 63_393_614, 64_462_070, 64_482_517, 64_488_324, 64_515_895, 64_531_406, 64_548_009, 64_561_742, 64_581_984, 64_600_208, 64_622_137, 64_652_072, 64_708_051, 64_752_903, 64_893_501, 64_914_850, 64_929_650, 64_962_231, 64_981_509, 64_999_599, 65_017_400, 65_033_743, 65_050_405, 65_064_752, 65_084_421, 65_097_794, 65_120_895, 65_774_310, 65_774_312, 65_785_953, 65_832_005, 65_848_409, 65_875_257, 65_894_012, 65_894_016, 65_894_019, 65_913_856, 65_929_804, 65_944_989, 65_969_739, 66_001_633, 66_020_404, 66_033_528]),
+];
+
+/// Whole account histories, paged out of the published index, against Horizon's.
+/// Run: `cargo test --release --test base account_histories -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "live: archive.solixdb.com with a published account base"]
+async fn account_histories_match_horizon() {
+    let (archive, level, _) = published("account").await;
+    for (account, horizon) in HORIZON_ACCOUNTS {
+        // 1. All pages up to the last ledger Horizon was asked for: newest first, no repeats.
+        let key = account_key(account);
+        let ours = history(&archive, &level, key, 66_048_000).await;
+        assert!(ours.windows(2).all(|w| w[0] > w[1]), "{account}: order");
+
+        // 2. Every ledger Horizon lists.
+        for ledger in horizon {
+            assert!(ours.contains(ledger), "{account}: {ledger} missing");
+        }
+
+        // 3. The index also lists contract events that name the account, which Horizon doesn't. Each
+        //    such ledger, decoded, must really hold it.
+        let extra: Vec<u32> = ours.into_iter().filter(|l| !horizon.contains(l)).collect();
+        println!(
+            "{account}: {} from Horizon, {} extra",
+            horizon.len(),
+            extra.len()
+        );
+        let archive = &archive;
+        let checked: Vec<()> = stream::iter(extra)
+            .map(|ledger| async move {
+                let meta = archived_ledger(archive, ledger).await;
+                let (_, accounts) = ledger_entries(&meta, network_id(NET)).unwrap();
+                assert!(
+                    accounts.contains(&Entry { key, ledger }),
+                    "{account}: {ledger}"
+                );
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        drop(checked);
+    }
+}
+
 /// The published index, through the public URL, against ledgers from the SDF lake.
 /// Run: `cargo test --release --test base published -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "live: archive.solixdb.com with a published tx base, and the SDF lake"]
 async fn published_base_finds_real_transactions() {
-    let (archive, level, chunks) = published().await;
+    let (archive, level, chunks) = published("tx").await;
     let lake = Lake::connect(PUBNET_URL, NET).await.unwrap();
 
     // 1. 20 ledgers spread over the covered chunks, the first and last ledger included.
