@@ -140,6 +140,8 @@ pub async fn build_base(
     };
     let levels = manifest.indexes.entry(name.into()).or_default();
     levels.insert("base".into(), base);
+    // `base` now covers every sealed chunk, and a chunk may be in only one level.
+    levels.remove("recent");
     let chunk_bytes: u64 = sources.iter().map(|s| s.chunk_bytes).sum();
     manifest.size_bytes = chunk_bytes + index_bytes(store, network_dir, &manifest.indexes).await?;
     let json = serde_json::to_vec_pretty(&manifest).expect("Manifest serializes");

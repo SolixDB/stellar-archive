@@ -341,6 +341,43 @@ async fn manifest_names_the_level_and_what_it_covers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn a_new_base_empties_its_own_recent_only() {
+    let dir = temp_dir("recent");
+    fake_archive(&dir);
+    // 1. Both indexes have a `recent` with one small file, as the hourly job leaves them.
+    let recent = |ext: &str| {
+        write(
+            &dir,
+            &format!("pubnet/v1/{ext}/recent/g000003/000.idx"),
+            &[0; 50],
+        );
+        serde_json::json!({ "recent": {
+            "path": format!("{ext}/recent/g000003"), "shard_bits": 8, "chunks": [[9, 9]]
+        } })
+    };
+    let mut m = manifest(&dir);
+    m["indexes"] = serde_json::json!({ "tx": recent("txidx"), "account": recent("acctidx") });
+    let json = serde_json::to_vec(&m).unwrap();
+    write(&dir, "pubnet/v1/manifest.json", &json);
+
+    // 2. The new tx base covers every chunk, so tx `recent` goes; the account index is untouched.
+    run(&dir, Index::Tx).await.unwrap();
+    let after = manifest(&dir);
+    let level = serde_json::json!({ "base": {
+        "path": "txidx/base/g000004", "shard_bits": 12, "chunks": [[3, 4], [9, 9]]
+    } });
+    assert_eq!(after["indexes"]["tx"], level);
+    assert_eq!(after["indexes"]["account"], m["indexes"]["account"]);
+
+    // 3. The dropped level isn't counted, the account's 50 bytes are; its files stay for readers
+    //    that hold the old manifest.
+    let total = chunk_bytes(&dir) + folder_bytes(&dir, "txidx/base/g000004") + 50;
+    assert_eq!(after["size_bytes"], total);
+    assert!(dir.join("pubnet/v1/txidx/recent/g000003/000.idx").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Damages the fake archive, then expects an error and an untouched manifest.
 async fn fails_cleanly(name: &str, index: Index, damage: impl Fn(&FsPath)) {
     let dir = temp_dir(name);
