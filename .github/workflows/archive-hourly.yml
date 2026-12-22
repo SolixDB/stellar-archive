@@ -1,5 +1,5 @@
-# Every hour: seals each chunk the SDF lake now has whole (pack, same code as the backfill), then
-# writes manifest.json. Then copies the ledgers after that into one tail file, and indexes every
+# Every hour: seals each chunk the SDF lake now has whole (pack, same code as the backfill), writing
+# manifest.json after each one. Then copies the ledgers after that into one tail file, and indexes every
 # sealed chunk the base level doesn't cover (`recent`). One of these failing doesn't stop the others.
 # Nothing to do: no write. A failed run opens one issue (or comments on it).
 # Rerun-safe: next and tail start from the manifest, pack skips chunks already complete, and recent
@@ -47,7 +47,8 @@ jobs:
           done
           bin=./target/release/stellar-archive
 
-          # 1. Seal, oldest first, while the lake has the next chunk whole.
+          # Seal, oldest first, while the lake has the next chunk whole. The manifest is written after
+          # each chunk, because `next` reads it to pick the one after.
           packed=0
           while (( packed < MAX )); do
             id=$($bin next --store "s3://$BUCKET")
@@ -60,16 +61,16 @@ jobs:
               exit 1
             fi
             echo "| $id | $(( $(date +%s) - start )) | $(( $(jq '.files.lcm.size' chunk.json) / 1000000 )) |" >> "$GITHUB_STEP_SUMMARY"
+            $bin manifest --store "s3://$BUCKET" > manifest.json
             packed=$(( packed + 1 ))
           done
 
-          # 2. Manifest only if something changed.
           if (( packed == 0 )); then
             echo "Nothing to seal" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          $bin manifest --store "s3://$BUCKET" > manifest.json
           {
+            echo
             echo '```json'
             cat manifest.json
             echo '```'
