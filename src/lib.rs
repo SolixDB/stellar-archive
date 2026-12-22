@@ -10,6 +10,7 @@ mod manifest;
 mod pack;
 mod reindex;
 mod store;
+mod tail;
 mod xdr;
 
 pub use base::{Index, build_base, build_recent};
@@ -29,6 +30,7 @@ pub use manifest::{Latest, Level, Manifest, TailFile, after_sealed, next_chunk, 
 pub use pack::{PackOptions, pack_chunk};
 pub use reindex::{Derived, Reindexed, reindex};
 pub use store::open_store;
+pub use tail::{newest_ledger, write_tail};
 pub use xdr::{decode_batch, history_entry, ledger_sequence, match_envelopes, network_id};
 
 /// Provenance only (`packer` key). Readers never depend on it: the spec defines the files, not this tool.

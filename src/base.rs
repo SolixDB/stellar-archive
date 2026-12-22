@@ -212,11 +212,11 @@ async fn build(
     Ok(manifest)
 }
 
-fn manifest_path(network_dir: &str) -> Path {
+pub(crate) fn manifest_path(network_dir: &str) -> Path {
     Path::from(format!("{network_dir}/v1/manifest.json"))
 }
 
-async fn read_manifest(store: &dyn ObjectStore, network_dir: &str) -> Result<Manifest> {
+pub(crate) async fn read_manifest(store: &dyn ObjectStore, network_dir: &str) -> Result<Manifest> {
     let bytes = store
         .get(&manifest_path(network_dir))
         .await?

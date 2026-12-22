@@ -33,12 +33,14 @@ pub struct PackOptions {
 }
 
 /// What `pack_range` wrote. Hashes are lowercase hex.
-struct Packed {
-    files: Files,
+pub(crate) struct Packed {
+    pub files: Files,
     /// Hash of the ledger before the range.
-    prev_hash: String,
-    first_hash: String,
-    last_hash: String,
+    pub prev_hash: String,
+    pub first_hash: String,
+    pub last_hash: String,
+    /// Of the last ledger.
+    pub close_time: u64,
 }
 
 /// One ledger as fetched and checked: its record, `.hdr` entry, `previousLedgerHash` and index entries.
@@ -93,7 +95,7 @@ pub async fn pack_chunk(
 
 /// Writes ledgers `first..=last` from the lake as `.lcm`, `.idx`, `.hdr`, `.txidx` and `.acctidx`,
 /// each at `path(extension)`. `prev_hash` and `concurrency` as in `PackOptions`.
-async fn pack_range(
+pub(crate) async fn pack_range(
     lake: &Lake,
     store: &dyn ObjectStore,
     path: impl Fn(&str) -> Path,
@@ -117,7 +119,9 @@ async fn pack_range(
     // 2. The derived files, bound to the .lcm by its sha256: written through the same code as
     //    `reindex`, so a rebuild from the .lcm alone gives the same bytes.
     let headers = &lcm.derived.headers;
-    let (first_hash, last_hash) = (hex(&headers[0].hash), hex(&headers[headers.len() - 1].hash));
+    let newest = &headers[headers.len() - 1];
+    let (first_hash, last_hash) = (hex(&headers[0].hash), hex(&newest.hash));
+    let close_time = newest.close_time;
     let derived = lcm
         .derived
         .files(lake.passphrase(), first, &lcm.sha256, Some(PACKER));
@@ -157,6 +161,7 @@ async fn pack_range(
         prev_hash: hex(&lcm.prev_hash),
         first_hash,
         last_hash,
+        close_time,
     })
 }
 
