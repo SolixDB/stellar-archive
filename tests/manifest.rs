@@ -174,3 +174,70 @@ async fn indexes_survive_a_new_chunk() {
     assert_eq!(after["size_bytes"], 2 * 1113 + 570);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A tail file as the manifest lists it.
+fn tail_file(first: u32, last: u32) -> serde_json::Value {
+    let file = serde_json::json!({ "size": 50, "sha256": hex(&[7u8; 32]) });
+    serde_json::json!({
+        "first": first, "last": last, "path": format!("tail/{first:010}-{last:010}"),
+        "lcm": file, "idx": file, "hdr": file, "txidx": file, "acctidx": file
+    })
+}
+
+/// Chunk 3 sealed, and `tail` published after it with `latest` at its last ledger.
+async fn with_tail(name: &str, tail: &[serde_json::Value]) -> (PathBuf, serde_json::Value) {
+    let dir = temp_dir(name);
+    fake_chunk(&dir, 3, None);
+    run(&dir).await.unwrap();
+    let mut m = read(&dir);
+    let last = tail.last().unwrap()["last"].as_u64().unwrap() as u32;
+    m["tail"] = tail.into();
+    m["latest"] = serde_json::json!({
+        "ledger": last, "hash": hex(&hash(last)), "close_time": 1_700_000_000 + last as u64
+    });
+    std::fs::write(manifest_file(&dir), m.to_string()).unwrap();
+    (dir, m)
+}
+
+fn read(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(manifest_file(dir)).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn sealing_a_chunk_drops_its_tail_files() {
+    // 1. All of the tail is in chunk 4: gone once 4 is sealed, and `latest` is the chunk's end.
+    let tail = [tail_file(64_000, 64_719), tail_file(64_720, 79_999)];
+    let (dir, _) = with_tail("tail-sealed", &tail).await;
+    fake_chunk(&dir, 4, None);
+    let m = run(&dir).await.unwrap();
+    assert!(m.tail.is_empty());
+    assert_eq!(m.latest.ledger, 79_999);
+    assert_eq!(m.latest.hash, hex(&hash(79_999)));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. Sealing was late and the tail already reaches into chunk 5: that part stays.
+    let tail = [tail_file(64_000, 79_999), tail_file(80_000, 80_719)];
+    let (dir, before) = with_tail("tail-late", &tail).await;
+    fake_chunk(&dir, 4, None);
+    run(&dir).await.unwrap();
+    let after = read(&dir);
+    assert_eq!(after["sealed"], serde_json::json!([[3, 4]]));
+    assert_eq!(after["tail"], serde_json::json!([tail[1]]));
+    assert_eq!(after["latest"], before["latest"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_backfill_keeps_the_tail() {
+    let tail = [tail_file(64_000, 64_719), tail_file(64_720, 65_439)];
+    let (dir, before) = with_tail("tail-backfill", &tail).await;
+    fake_chunk(&dir, 2, None);
+    run(&dir).await.unwrap();
+    let after = read(&dir);
+    assert_eq!(after["sealed"], serde_json::json!([[2, 3]]));
+    assert_eq!(after["tail"], before["tail"]);
+    assert_eq!(after["latest"], before["latest"]);
+    // Tail files aren't sealed chunks: not in size_bytes.
+    assert_eq!(after["size_bytes"], 2 * 1113);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -98,10 +98,16 @@ fn fake_manifest(dir: &FsPath, sealed: &[[u32; 2]]) {
         info.files.size()
     };
     let size_bytes: u64 = sealed.iter().flat_map(|r| r[0]..=r[1]).map(size).sum();
+    // One tail file after chunk 9: an index build must hand it on untouched.
+    let file = serde_json::json!({ "size": 1, "sha256": hex(&SHA) });
+    let tail = serde_json::json!([{
+        "first": 160000, "last": 160719, "path": "tail/0000160000-0000160719",
+        "lcm": file, "idx": file, "hdr": file, "txidx": file, "acctidx": file
+    }]);
     let m = serde_json::json!({
         "format": "solixdb-archive", "version": "1.0", "network": NET, "chunk_size": 16000,
-        "generation": 3, "updated_at": "2026-12-18T07:08:09Z", "sealed": sealed, "tail": [],
-        "latest": { "ledger": 159999, "hash": hex(&SHA), "close_time": 1700000000u64 },
+        "generation": 3, "updated_at": "2026-12-18T07:08:09Z", "sealed": sealed, "tail": tail,
+        "latest": { "ledger": 160719, "hash": hex(&SHA), "close_time": 1700000000u64 },
         "size_bytes": size_bytes
     });
     let json = serde_json::to_vec(&m).unwrap();

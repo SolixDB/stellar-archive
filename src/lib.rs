@@ -25,7 +25,7 @@ pub use lcm::{frame_len, read_file_header, write_file_header};
 pub use ledgers::{
     HeaderEntry, Offset, header_entry, hex, parse_hash, read_hdr, read_idx, write_hdr, write_idx,
 };
-pub use manifest::{Latest, Level, Manifest, after_sealed, next_chunk, write_manifest};
+pub use manifest::{Latest, Level, Manifest, TailFile, after_sealed, next_chunk, write_manifest};
 pub use pack::{PackOptions, pack_chunk};
 pub use reindex::{Derived, Reindexed, reindex};
 pub use store::open_store;

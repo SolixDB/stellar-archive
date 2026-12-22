@@ -5,7 +5,7 @@ use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, chunk_path, first_ledger};
+use crate::chunk::{CHUNK_LEDGERS, ChunkInfo, Files, chunk_path, first_ledger};
 use crate::error::{Error, Result};
 use crate::header::format_err;
 use crate::lake::Lake;
@@ -21,13 +21,24 @@ pub struct Manifest {
     pub updated_at: String,
     /// Inclusive chunk-id ranges.
     pub sealed: Vec<[u32; 2]>,
-    /// Tail files come with the hourly job; empty until then.
-    pub tail: Vec<serde_json::Value>,
+    /// Ledgers newer than the last sealed chunk, oldest first.
+    pub tail: Vec<TailFile>,
     pub latest: Latest,
     pub size_bytes: u64,
     /// Index (`tx`, `account`) → level (`base`, `recent`, `tail`). Left out until one is built.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub indexes: BTreeMap<String, BTreeMap<String, Level>>,
+}
+
+/// One tail file: the same five files as a chunk, for fewer ledgers, all in one chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailFile {
+    pub first: u32,
+    pub last: u32,
+    /// Relative to `v1/`, without extension.
+    pub path: String,
+    #[serde(flatten)]
+    pub files: Files,
 }
 
 /// The current generation of one index level.
@@ -109,19 +120,29 @@ pub async fn write_manifest(
         .ok_or_else(|| format_err("json", format!("chunk {}: bad lcm sha256", top.chunk)))?;
     let entries = read_hdr(&hdr, network, top.first, Some(&lcm_sha))?;
     let close_time = entries.last().map_or(0, |e| e.close_time);
+    let mut latest = Latest {
+        ledger: top.last,
+        hash: top.last_hash.clone(),
+        close_time,
+    };
 
-    // 5. generation = stored + 1, indexes kept as they are: a new chunk isn't in them yet. The
-    //    manifest is written last. Content-Type comes from the Worker.
-    let (generation, indexes) = match store.get(&manifest_path).await {
+    // 5. generation = stored + 1, indexes kept as they are: a new chunk isn't in them yet. Tail
+    //    files past the newest sealed chunk stay, and `latest` with them; a backfill changes neither.
+    let (generation, indexes, tail) = match store.get(&manifest_path).await {
         Ok(got) => {
-            let old: Manifest = serde_json::from_slice(&got.bytes().await?)
+            let mut old: Manifest = serde_json::from_slice(&got.bytes().await?)
                 .map_err(|e| format_err("manifest", e.to_string()))?;
-            (old.generation + 1, old.indexes)
+            old.tail.retain(|t| t.first > top.last);
+            if !old.tail.is_empty() {
+                latest = old.latest;
+            }
+            (old.generation + 1, old.indexes, old.tail)
         }
-        Err(object_store::Error::NotFound { .. }) => (1, BTreeMap::new()),
+        Err(object_store::Error::NotFound { .. }) => (1, BTreeMap::new(), Vec::new()),
         Err(e) => return Err(e.into()),
     };
 
+    // 6. The manifest is written last. Content-Type comes from the Worker.
     let size_bytes = chunk_bytes + index_bytes(store, network_dir, &indexes).await?;
     let manifest = Manifest {
         format: "solixdb-archive".into(),
@@ -131,12 +152,8 @@ pub async fn write_manifest(
         generation,
         updated_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
         sealed,
-        tail: Vec::new(),
-        latest: Latest {
-            ledger: top.last,
-            hash: top.last_hash.clone(),
-            close_time,
-        },
+        tail,
+        latest,
         size_bytes,
         indexes,
     };
