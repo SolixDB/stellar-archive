@@ -1,13 +1,15 @@
 # Every hour: seals each chunk the SDF lake now has whole (pack, same code as the backfill), then
-# writes manifest.json. Then indexes every sealed chunk the base level doesn't cover (`recent`).
+# writes manifest.json. Then copies the ledgers after that into one tail file, and indexes every
+# sealed chunk the base level doesn't cover (`recent`). One of these failing doesn't stop the others.
 # Nothing to do: no write. A failed run opens one issue (or comments on it).
-# Rerun-safe: next starts from the manifest, pack skips chunks already complete, and recent compares
-# what is indexed with what is sealed, so a failed index build is retried an hour later.
+# Rerun-safe: next and tail start from the manifest, pack skips chunks already complete, and recent
+# compares what is indexed with what is sealed, so a failed index build is retried an hour later.
 name: archive-hourly
 on:
   schedule:
-    # Minute 17, not 0: GitHub says the start of every hour is high load and runs may be dropped.
-    - cron: "17 * * * *"
+    # Minute 27: the lake uploads one batch an hour, at about :19 to :24 (measured 2026-12-22). The
+    # archive-gateway Worker starts this workflow at the same minute; this schedule is the fallback.
+    - cron: "27 * * * *"
   workflow_dispatch:
     inputs:
       max_chunks: { description: "Most chunks to seal in this run", required: true, default: "10" }
@@ -72,6 +74,36 @@ jobs:
             cat manifest.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Copy the newest ledgers
+        # After sealing, so the tail starts in the chunk that is still open. Before the indexes, which
+        # take minutes.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          AWS_REGION: ${{ secrets.B2_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+          BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          for v in AWS_ENDPOINT AWS_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY BUCKET; do
+            [ -n "${!v}" ] || { echo "::error::secret for $v is not set"; exit 1; }
+          done
+          began=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          start=$(date +%s)
+          if ! ./target/release/stellar-archive tail --store "s3://$BUCKET" > tail.json; then
+            echo "Tail: failed" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::tail failed"
+            exit 1
+          fi
+          now=$(date +%s)
+          age=$(( (now - $(jq .latest.close_time tail.json)) / 60 ))
+          # The manifest comes back unchanged when the lake had nothing new.
+          if [[ "$(jq -r .updated_at tail.json)" > "$began" ]]; then
+            range=$(jq -r '.tail[-1] | "\(.first)-\(.last), \(.last - .first + 1) ledgers, \(.lcm.size / 1000000 | floor) MB"' tail.json)
+            echo "Tail: $range in $(( now - start )) s. Newest ledger closed $age min ago" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Tail: nothing new in the lake. Newest ledger closed $age min ago" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Index new chunks
         # Its own step: it also runs when there was nothing to seal, or sealing failed.
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}

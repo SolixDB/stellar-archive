@@ -14,20 +14,21 @@ pubnet/v1/
 ├── chunks/{id}.lcm .idx .hdr .json       16,000 ledgers per chunk (~22 h, ~2.9 GB), never change
 │   chunks/{id}.txidx .acctidx            the chunk's own lookup entries, never change
 ├── tail/{first}-{last}.lcm .idx .hdr     newest ledgers, one file per hour, until the chunk is sealed
-├── txidx/{base|recent|tail}/g{n}/…       transaction hash → ledger
-└── acctidx/{base|recent|tail}/g{n}/…     account → ledgers
+│   tail/{first}-{last}.txidx .acctidx    the tail file's own lookup entries
+├── txidx/{base|recent}/g{n}/…            transaction hash → ledger
+└── acctidx/{base|recent}/g{n}/…          account → ledgers
 ```
 
 **Reading**
 
 - **A ledger:** chunk = ledger / 16000 → its entry in `.idx` → one range read of `.lcm`.
 - **A range:** one streamed request per chunk, split across threads (Jetstreamer's approach), instead of one request per ledger as with the lake.
-- **A transaction:** look up its hash in the three index levels at once → candidate ledger → decode it and confirm the full hash.
+- **A transaction:** look up its hash in both index levels and the tail files' own indexes at once → candidate ledger → decode it and confirm the full hash.
 - **An account's history:** same index format, read backwards from "before ledger X", newest first, 50 per page.
 
 **Updating** (one command, the packer, run only by GitHub Actions)
 
-- **Hourly:** new ledgers → one tail file; rebuild the `tail` index level.
+- **Hourly:** new ledgers → one tail file, with its own indexes.
 - **When a chunk fills (~daily):** repack it from the lake, check every ledger's hash chain, rebuild `recent` with it.
 - **Monthly:** merge `recent` into `base`. **Weekly:** read chunks back through the public URL and re-check them.
 - The manifest is always written last, so readers never see half-written data.
@@ -203,7 +204,7 @@ Two indexes, one file format and one lookup rule:
 - **Tx index:** "which ledger holds transaction `a3f9c1…`?" ~11.8B keys at full history.
 - **Account index:** "which ledgers did account `GABC…` appear in, newest first?" ~19.4B entries at full history.
 
-Both answer in one small read per level, with all levels read in parallel: one round trip.
+Both answer in one small read per level and per tail file, all in parallel: one round trip.
 
 ### What goes in
 
@@ -235,35 +236,34 @@ Rules version `extract = 1`. Both indexes are defined on the ledger's XDR alone.
 | H | 12 × ⌈count / 1024⌉ | fence table: the first entry (key, ledger) of each block of 1,024 entries |
 | after the fence | 12 × count | entries, sorted by (key, ledger) |
 
-### Three levels
+### Two levels, and the tail files
 
 | Level | Covers | Rebuilt | `shard_bits` | Size at full history (tx + account) |
 |---|---|---|---|---|
 | `base` | Sealed chunks up to the last monthly rebuild | Monthly | 12 (4,096 shards) | ~374 GB, shards ~34–57 MB |
 | `recent` | Sealed chunks since then (≤ ~31) | When a chunk seals (daily) | 8 (256 shards) | ~5–7 GB |
-| `tail` | The unsealed tail files | Hourly | 4 (16 shards) | ≤ ~250 MB |
 
 ```
 {network}/v1/{txidx|acctidx}/{level}/g{generation:06}/{shard:03x}.idx
 ```
 
-Every entry is in exactly one level. `generation` is the manifest generation that first published it; each generation is a new folder, written once and never changed, so shards cache for a year. The manifest's `indexes` field names the current generation of each level and the chunks it covers.
+Every sealed chunk's entries are in exactly one level. Ledgers in tail files are in no level: each tail file has its own `.txidx` and `.acctidx`, in the same format as a chunk's (one shard, `shard_bits` = 0), at most ~24 files of a few MB. A level's `generation` is the manifest generation that first published it; each generation is a new folder, written once and never changed, so shards cache for a year. The manifest's `indexes` field names the current generation of each level and the chunks it covers.
 
 ### Lookup
 
-For each level, in parallel:
+For each level, and each tail file's own index, in parallel:
 
 1. Shard = top `shard_bits` of `key`. Read its header and fence table (once; cached).
 2. **Tx:** read the blocks from the last block whose first entry is below (`key`, 0) through the last block whose first entry is at or below (`key`, max): one block (12 KB) almost always. Each entry with that key is a candidate ledger.
-3. **Account, a page of `limit` ledgers before ledger `X`** (first page: `X` = max): start at the block holding the last entry below (`key`, `X`) and read backwards until `limit` entries with that key are found or the key's run ends. Pages come out newest first; the next page uses the last ledger returned as `X`. Levels are joined newest first: tail, then recent, then base.
+3. **Account, a page of `limit` ledgers before ledger `X`** (first page: `X` = max): start at the block holding the last entry below (`key`, `X`) and read backwards until `limit` entries with that key are found or the key's run ends. Pages come out newest first; the next page uses the last ledger returned as `X`. Join them newest first: the tail files from last to first, then recent, then base.
 4. Decode each candidate ledger and keep only what really matches: a transaction with the full 32-byte hash, or a ledger in which the account appears under the `extract` rules. This makes a shared 8-byte key harmless (expected about once in all tx history).
 
 ### Updating
 
 - **Chunk index files are the source; the levels are built from them.** The packer writes each chunk's tx and account entries, sorted, in the same shard file format (`level` = `chunk`, `generation` = 0, `shard` = 0, `shard_bits` = 0, plus `first` and `data_sha256` of the chunk): `chunks/{id:06}.txidx` and `chunks/{id:06}.acctidx`. Like Old Faithful's per-epoch indexes, they are written once and kept: any level can be rebuilt by merging them, without decoding a `.lcm`, and a reader that has the files locally can look up one chunk at a time without the levels. Both can always be rebuilt from the `.lcm` alone.
-- **Sealing a chunk:** rebuild `recent` from the `.txidx` / `.acctidx` of every sealed chunk `base` doesn't cover, and rebuild `tail` without it. The old `recent` is never an input, so damage in it can't carry over. The hourly job compares `sealed` with what the levels cover, so a build that failed is retried an hour later.
+- **Sealing a chunk:** rebuild `recent` from the `.txidx` / `.acctidx` of every sealed chunk `base` doesn't cover. The old `recent` is never an input, so damage in it can't carry over. The hourly job compares `sealed` with what the levels cover, so a build that failed is retried an hour later.
 - **Monthly:** merge `recent` into `base` (one linear pass per shard, shards in parallel across runners); `recent` starts empty. A lost or damaged level, or a new `shard_bits`, is rebuilt the same way from the chunk index files.
-- **Hourly:** rebuild `tail` from the tail files' entries.
+- **Hourly:** nothing to merge: a tail file's indexes are written with it, and leave the manifest with it when its chunk is sealed.
 - Merging is not the bottleneck (556M entries/s on one core); moving the files is.
 
 ### Prototype results
@@ -318,10 +318,10 @@ One command writes every file: `stellar-archive pack`. It does in one pass what 
 Ledgers newer than the last sealed chunk live in tail files, same formats as a chunk:
 
 ```
-{network}/v1/tail/{first:010}-{last:010}.lcm   .idx   .hdr
+{network}/v1/tail/{first:010}-{last:010}.lcm   .idx   .hdr   .txidx   .acctidx
 ```
 
-- Written by `pack --tail`: from the manifest's latest ledger + 1 to the lake's tip, stopping at the first ledger the lake doesn't have yet (the tip, not an error) or at the chunk's last ledger, whichever comes first. **A tail file never crosses a chunk boundary.**
+- Written by `stellar-archive tail`: from the manifest's latest ledger + 1 to the lake's tip, stopping at the first ledger the lake doesn't have yet (the tip, not an error) or at the chunk's last ledger, whichever comes first. **A tail file never crosses a chunk boundary.**
 - One tail file per hour, ~720 ledgers, ~130 MB.
 
 ### Sealing
@@ -329,10 +329,9 @@ Ledgers newer than the last sealed chunk live in tail files, same formats as a c
 When the manifest's latest ledger reaches a chunk's last ledger, the chunk is sealed:
 
 1. `pack --chunk N` rebuilds the whole chunk **from the lake**: the same code as the backfill, so every sealed chunk is made and checked the same way. The tail files are not joined.
-2. Its `.hdr` must equal the chunk's tail `.hdr` entries joined in order (cheap cross-check).
-3. New `recent` generations are built from the chunk index files, with the chunk's tx and account entries, and `tail` is rebuilt without them (see [Lookup indexes](#lookup-indexes)).
-4. The manifest gains the chunk and the new index generations, and drops its tail files.
-5. The tail objects and old index generations are deleted a day later, so readers holding an old manifest (cached 60 s) never hit a missing file.
+2. The manifest gains the chunk and drops its tail files.
+3. New `recent` generations are built from the chunk index files, with the chunk's tx and account entries (see [Lookup indexes](#lookup-indexes)), and the manifest names them. Until then the chunk's own `.txidx` and `.acctidx` answer for it.
+4. The tail objects and old index generations are deleted a day later, so readers holding an old manifest (cached 60 s) never hit a missing file.
 
 ### Order of writes
 
@@ -342,7 +341,7 @@ Data objects (`.lcm`) → small objects (`.idx`, `.hdr`, `.txidx`, `.acctidx`) �
 
 | Workflow | When | Does |
 |---|---|---|
-| `archive-hourly` | Every hour (cron) | Seal any finished chunk, rebuild `recent` if a sealed chunk is in no level, write one tail file, rebuild `tail`, abort stale multipart uploads, write the manifest |
+| `archive-hourly` | Every hour (cron) | Seal any finished chunk, write one tail file, rebuild `recent` if a sealed chunk is in no level, abort stale multipart uploads, write the manifest |
 | `archive-backfill` | By hand, with a chunk range | Matrix of `pack --chunk N` jobs in parallel; a final job adds the chunks to the manifest in one write |
 | `archive-index` | By hand, for one index | Merges the `.txidx` or `.acctidx` files of every sealed chunk into a new `base` of that index, on one runner, 1/16 of the key range at a time; then writes the manifest |
 | `archive-monthly` | Monthly | Merge `recent` into a new `base` (shards in parallel); empty `recent`; write the manifest |
@@ -371,17 +370,17 @@ Two kinds of JSON file: one small manifest that changes, and one small file per 
     { "first": 65488000, "last": 65488719, "path": "tail/0065488000-0065488719",
       "lcm": { "size": 131000000, "sha256": "…" },
       "idx": { "size": 8811, "sha256": "…" },
-      "hdr": { "size": 28951, "sha256": "…" } }
+      "hdr": { "size": 28951, "sha256": "…" },
+      "txidx": { "size": 3400000, "sha256": "…" },
+      "acctidx": { "size": 5300000, "sha256": "…" } }
   ],
   "latest": { "ledger": 65488719, "hash": "…", "close_time": 1794743617 },
   "size_bytes": 830000000000,
   "indexes": {
     "tx":      { "base":   { "path": "txidx/base/g001100",   "shard_bits": 12, "chunks": [[3805, 4089]] },
-                 "recent": { "path": "txidx/recent/g001234", "shard_bits": 8,  "chunks": [[4090, 4092]] },
-                 "tail":   { "path": "txidx/tail/g001240",   "shard_bits": 4 } },
+                 "recent": { "path": "txidx/recent/g001234", "shard_bits": 8,  "chunks": [[4090, 4092]] } },
     "account": { "base":   { "path": "acctidx/base/g001100",   "shard_bits": 12, "chunks": [[3805, 4089]] },
-                 "recent": { "path": "acctidx/recent/g001234", "shard_bits": 8,  "chunks": [[4090, 4092]] },
-                 "tail":   { "path": "acctidx/tail/g001240",   "shard_bits": 4 } }
+                 "recent": { "path": "acctidx/recent/g001234", "shard_bits": 8,  "chunks": [[4090, 4092]] } }
   }
 }
 ```
@@ -396,7 +395,7 @@ Two kinds of JSON file: one small manifest that changes, and one small file per 
 | `tail` | every reader | Unsealed ledgers, oldest first, with each file's size and sha256 (at most ~24 entries) |
 | `latest` | hourly job, site | Restart point and hash-chain link for the next tail; freshness on the site. Hashes are lowercase hex |
 | `size_bytes` | site | Total size of the sealed chunks' files (`.lcm`, `.idx`, `.hdr`, `.txidx`, `.acctidx`) and of the current index levels |
-| `indexes` | API, hourly and monthly jobs | Current generation of each level of each index: its folder, shard count and, for `base` and `recent`, `chunks`: the inclusive chunk-id ranges it covers. No chunk is in two levels of one index. A chunk in `sealed` but in no level isn't indexed yet, so a key that isn't found may still be in it. `tail` covers exactly the files in `tail`. Absent until the first index is built |
+| `indexes` | API, hourly and monthly jobs | Current generation of each level of each index: its folder, shard count and `chunks`: the inclusive chunk-id ranges it covers. No chunk is in two levels of one index. A chunk in `sealed` but in no level isn't indexed yet, so a key that isn't found may still be in it: read its own `.txidx` or `.acctidx`. Tail files are in no level either. Absent until the first index is built |
 
 ### `{network}/v1/chunks/{id:06}.json` (written once; cached 1 year)
 
@@ -471,6 +470,6 @@ Every claim this design rests on, tested on real data on 2026-12-16.
 - **Self-describing headers** (Old Faithful's `indexmeta`): every file says what it is, which network and which range, so mirrors, local copies and mixed tools can't confuse files.
 - **Data frozen, derived files replaceable** (Old Faithful's lesson): writing terabytes again is the one thing we must never need. Every index can be rebuilt from `.lcm` and replaced next to the old one.
 - **Sorted, sharded indexes** instead of Old Faithful's per-epoch `sig-to-cid` / `gsfa` + epoch-by-epoch search: one read per level instead of one per chunk, for transactions and for quiet accounts alike. The per-chunk entries are kept too (`.txidx`, `.acctidx`), as Old Faithful keeps its per-epoch indexes: the levels are a cache built from them, not the only copy. Instead of its compactindex (perfect hashing, ~7 B/entry): our 12 B entries cost a little more storage but merge in one linear pass, where a compactindex must be rebuilt from scratch.
-- **Three levels** (`base` monthly, `recent` daily, `tail` hourly) instead of one: same lookups (all levels in parallel), same space, but the daily rewrite is ~5–7 GB instead of ~374 GB at full history.
+- **Two levels** (`base` monthly, `recent` daily) instead of one: same lookups (both in parallel), same space, but the daily rewrite is ~5–7 GB instead of ~374 GB at full history. The newest hours have no level of their own: reading each tail file's small index costs a few more parallel reads and saves a rebuild every hour.
 - **One format for both indexes:** the tx and account indexes share entries, shards, fences and merge code.
 - **Chunk id from arithmetic** instead of a list of chunks: readers need the manifest only to learn how far the archive goes.
