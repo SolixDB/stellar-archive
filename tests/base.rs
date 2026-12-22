@@ -1,4 +1,4 @@
-//! The lookup indexes' `base` level: every chunk's entries merged into 4,096 shards, then the
+//! The lookup indexes' `base` and `recent` levels: chunks' entries merged into shards, then the
 //! manifest.
 //! Lookups here follow docs/format.md ("Lookup") on their own, with ranged reads only.
 //! Offline: `cargo test --test base`. Ignored ones say what they need.
@@ -10,9 +10,9 @@ use object_store::http::{HttpBuilder, HttpStore};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use stellar_archive::{
     ChunkInfo, Entry, FileInfo, Files, Header, Index, Lake, PUBNET_PASSPHRASE, PUBNET_URL,
-    account_key, build_base, chunk_of, chunk_path, decode_batch, first_ledger, hex, ledger_entries,
-    ledger_sequence, network_id, open_store, parse_hash, read_chunk_index, read_idx, tx_key,
-    write_chunk_index,
+    account_key, build_base, build_recent, chunk_of, chunk_path, decode_batch, first_ledger, hex,
+    ledger_entries, ledger_sequence, network_id, open_store, parse_hash, read_chunk_index,
+    read_idx, tx_key, write_chunk_index,
 };
 use stellar_xdr::{LedgerCloseMeta, TransactionResultPair, TransactionResultResult};
 
@@ -90,12 +90,19 @@ fn fake_chunk(dir: &FsPath, id: u32, entries: &mut Vec<Entry>) {
     write(dir, &chunk_path("pubnet", id, "json"), &json);
 }
 
+/// Call it after `fake_chunk`: `size_bytes` is the sealed chunks' files, as `write_manifest` counts it.
 fn fake_manifest(dir: &FsPath, sealed: &[[u32; 2]]) {
+    let size = |id| {
+        let json = std::fs::read(dir.join(chunk_path("pubnet", id, "json"))).unwrap();
+        let info: ChunkInfo = serde_json::from_slice(&json).unwrap();
+        info.files.size()
+    };
+    let size_bytes: u64 = sealed.iter().flat_map(|r| r[0]..=r[1]).map(size).sum();
     let m = serde_json::json!({
         "format": "solixdb-archive", "version": "1.0", "network": NET, "chunk_size": 16000,
         "generation": 3, "updated_at": "2026-12-18T07:08:09Z", "sealed": sealed, "tail": [],
         "latest": { "ledger": 159999, "hash": hex(&SHA), "close_time": 1700000000u64 },
-        "size_bytes": 123
+        "size_bytes": size_bytes
     });
     let json = serde_json::to_vec(&m).unwrap();
     write(dir, "pubnet/v1/manifest.json", &json);
@@ -155,6 +162,22 @@ async fn run(dir: &FsPath, index: Index) -> stellar_archive::Result<stellar_arch
     build_base(store.as_ref(), "pubnet", NET, index).await
 }
 
+async fn run_recent(
+    dir: &FsPath,
+    index: Index,
+) -> stellar_archive::Result<stellar_archive::Manifest> {
+    let store = open_store(dir.to_str().unwrap()).unwrap();
+    build_recent(store.as_ref(), "pubnet", NET, index).await
+}
+
+/// Changes one field of the stored manifest, as sealing a chunk would.
+fn set(dir: &FsPath, field: &str, value: serde_json::Value) {
+    let mut m = manifest(dir);
+    m[field] = value;
+    let json = serde_json::to_vec(&m).unwrap();
+    write(dir, "pubnet/v1/manifest.json", &json);
+}
+
 fn manifest(dir: &FsPath) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(dir.join("pubnet/v1/manifest.json")).unwrap()).unwrap()
 }
@@ -172,23 +195,29 @@ fn parse_entries(bytes: &[u8]) -> Vec<Entry> {
 
 /// Every entry of a level in shard order; checks each shard's name, header and key range.
 fn read_level(dir: &FsPath, level_path: &str, generation: &str, kind: &str) -> Vec<Entry> {
+    // {txidx|acctidx}/{level}/g{generation}
+    let level = level_path.split('/').nth(1).unwrap();
+    let bits = if level == "base" { 12 } else { 8 };
     let folder = dir.join("pubnet/v1").join(level_path);
-    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4096);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1 << bits);
     let mut all = Vec::new();
-    for shard in 0..4096u64 {
+    for shard in 0..1u64 << bits {
         let file = std::fs::read(folder.join(format!("{shard:03x}.idx"))).unwrap();
         let (header, h) = Header::parse(&file, "shard").unwrap();
         assert_eq!(header.get("kind"), Some(kind));
         assert_eq!(header.get("network"), Some(NET));
-        assert_eq!(header.get("level"), Some("base"));
+        assert_eq!(header.get("level"), Some(level));
         assert_eq!(header.get("generation"), Some(generation));
         assert_eq!(header.get("shard"), Some(shard.to_string().as_str()));
-        assert_eq!(header.get("shard_bits"), Some("12"));
+        assert_eq!(header.get("shard_bits"), Some(bits.to_string().as_str()));
         let count: usize = header.get("count").unwrap().parse().unwrap();
         let body = h + 12 * count.div_ceil(1024);
         assert_eq!(file.len(), body + 12 * count, "shard {shard:03x}");
         let entries = parse_entries(&file[body..]);
-        assert!(entries.iter().all(|e| e.key >> 52 == shard), "{shard:03x}");
+        assert!(
+            entries.iter().all(|e| e.key >> (64 - bits) == shard),
+            "{shard:03x}"
+        );
         all.extend(entries);
     }
     all
@@ -356,10 +385,10 @@ async fn a_new_base_empties_its_own_recent_only() {
             "path": format!("{ext}/recent/g000003"), "shard_bits": 8, "chunks": [[9, 9]]
         } })
     };
-    let mut m = manifest(&dir);
-    m["indexes"] = serde_json::json!({ "tx": recent("txidx"), "account": recent("acctidx") });
-    let json = serde_json::to_vec(&m).unwrap();
-    write(&dir, "pubnet/v1/manifest.json", &json);
+    let indexes = serde_json::json!({ "tx": recent("txidx"), "account": recent("acctidx") });
+    set(&dir, "indexes", indexes);
+    set(&dir, "size_bytes", (chunk_bytes(&dir) + 100).into());
+    let m = manifest(&dir);
 
     // 2. The new tx base covers every chunk, so tx `recent` goes; the account index is untouched.
     run(&dir, Index::Tx).await.unwrap();
@@ -375,6 +404,104 @@ async fn a_new_base_empties_its_own_recent_only() {
     let total = chunk_bytes(&dir) + folder_bytes(&dir, "txidx/base/g000004") + 50;
     assert_eq!(after["size_bytes"], total);
     assert!(dir.join("pubnet/v1/txidx/recent/g000003/000.idx").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recent_holds_what_base_does_not() {
+    let dir = temp_dir("recent-build");
+    let all = fake_archive(&dir);
+    let of = |ids: &[u32]| -> Vec<Entry> {
+        let in_ids = |e: &&Entry| ids.contains(&chunk_of(e.ledger));
+        all.iter().filter(in_ids).copied().collect()
+    };
+    // 1. `base` is built when only chunk 4 is sealed; then 9 is sealed.
+    fake_manifest(&dir, &[[4, 4]]);
+    run(&dir, Index::Tx).await.unwrap();
+    let base = manifest(&dir)["indexes"]["tx"]["base"].clone();
+    let level_bytes = folder_bytes(&dir, "txidx/base/g000004");
+    set(&dir, "sealed", serde_json::json!([[4, 4], [9, 9]]));
+    // As sealing leaves it: the sealed chunks' files (chunk 3 isn't one) + the current levels.
+    let chunk3 = {
+        let json = std::fs::read(dir.join(chunk_path("pubnet", 3, "json"))).unwrap();
+        let info: ChunkInfo = serde_json::from_slice(&json).unwrap();
+        info.files.size()
+    };
+    let sealed_bytes = chunk_bytes(&dir) - chunk3;
+    set(&dir, "size_bytes", (sealed_bytes + level_bytes).into());
+
+    // 2. `recent` = chunk 9 alone, in 256 shards; `base` stays; both count in size_bytes.
+    let returned = run_recent(&dir, Index::Tx).await.unwrap();
+    let after = manifest(&dir);
+    assert_eq!(serde_json::to_value(&returned).unwrap(), after);
+    assert_eq!(after["generation"], 5);
+    let recent = serde_json::json!({
+        "path": "txidx/recent/g000005", "shard_bits": 8, "chunks": [[9, 9]]
+    });
+    let want = serde_json::json!({ "tx": { "base": base, "recent": recent } });
+    assert_eq!(after["indexes"], want);
+    let total = sealed_bytes + level_bytes + folder_bytes(&dir, "txidx/recent/g000005");
+    assert_eq!(after["size_bytes"], total);
+    assert!(read_level(&dir, "txidx/recent/g000005", "5", "tx-ledger") == of(&[9]));
+
+    // 3. Chunk 3 is sealed too, below `base`: rebuilt whole, the gap kept. With `base`, every
+    //    entry is there exactly once.
+    set(&dir, "sealed", serde_json::json!([[3, 4], [9, 9]]));
+    run_recent(&dir, Index::Tx).await.unwrap();
+    let after = manifest(&dir);
+    let level = &after["indexes"]["tx"]["recent"];
+    assert_eq!(level["chunks"], serde_json::json!([[3, 3], [9, 9]]));
+    let recent = read_level(&dir, "txidx/recent/g000006", "6", "tx-ledger");
+    assert!(recent == of(&[3, 9]));
+    let mut both = read_level(&dir, "txidx/base/g000004", "4", "tx-ledger");
+    both.extend(recent);
+    both.sort_unstable();
+    assert!(both == all);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recent_with_nothing_new_writes_nothing() {
+    let dir = temp_dir("recent-idle");
+    fake_archive(&dir);
+    let path = dir.join("pubnet/v1/manifest.json");
+
+    // 1. `base` covers everything: no `recent` at all.
+    run(&dir, Index::Account).await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let returned = run_recent(&dir, Index::Account).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(returned.generation, 4);
+    assert!(!dir.join("pubnet/v1/acctidx/recent").exists());
+
+    // 2. `recent` already covers the rest: the second run leaves it.
+    let mut entries = vec![Entry {
+        key: 1,
+        ledger: first_ledger(10),
+    }];
+    fake_chunk(&dir, 10, &mut entries);
+    set(&dir, "sealed", serde_json::json!([[3, 4], [9, 10]]));
+    run_recent(&dir, Index::Account).await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+    run_recent(&dir, Index::Account).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!dir.join("pubnet/v1/acctidx/recent/g000006").exists());
+    let folder = "acctidx/recent/g000005";
+    let recent = read_level(&dir, folder, "5", "account-ledger");
+    assert!(recent == account_entries(&entries));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recent_needs_its_own_base() {
+    let dir = temp_dir("recent-no-base");
+    fake_archive(&dir);
+    // The other index having a base doesn't count.
+    run(&dir, Index::Tx).await.unwrap();
+    let before = manifest(&dir);
+    let error = run_recent(&dir, Index::Account).await.unwrap_err();
+    assert!(error.to_string().contains("index account"), "{error}");
+    assert_eq!(manifest(&dir), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

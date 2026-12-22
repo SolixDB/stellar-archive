@@ -96,13 +96,7 @@ pub async fn write_manifest(
     }
 
     // 3. Ranges of consecutive ids; gaps are allowed (backfill order).
-    let mut sealed: Vec<[u32; 2]> = Vec::new();
-    for c in &chunks {
-        match sealed.last_mut() {
-            Some(r) if r[1] + 1 == c.chunk => r[1] = c.chunk,
-            _ => sealed.push([c.chunk, c.chunk]),
-        }
-    }
+    let sealed = ranges(chunks.iter().map(|c| c.chunk));
     let chunk_bytes: u64 = chunks.iter().map(|c| c.files.size()).sum();
 
     // 4. Close time of the newest ledger: last entry of the top chunk's .hdr, bound to its .lcm.
@@ -149,6 +143,18 @@ pub async fn write_manifest(
     let json = serde_json::to_vec_pretty(&manifest).expect("Manifest serializes");
     store.put(&manifest_path, json.into()).await?;
     Ok(manifest)
+}
+
+/// Ascending chunk ids as inclusive ranges.
+pub(crate) fn ranges(ids: impl IntoIterator<Item = u32>) -> Vec<[u32; 2]> {
+    let mut out: Vec<[u32; 2]> = Vec::new();
+    for id in ids {
+        match out.last_mut() {
+            Some(r) if r[1] + 1 == id => r[1] = id,
+            _ => out.push([id, id]),
+        }
+    }
+    out
 }
 
 /// The chunk after the newest sealed one. Gaps lower down (backfills) don't matter.

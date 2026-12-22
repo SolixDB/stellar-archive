@@ -1,11 +1,11 @@
 use anyhow::Context;
 use std::path::Path;
 use stellar_archive::{
-    Index, Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, build_base, next_chunk,
-    open_store, pack_chunk, parse_hash, reindex, write_manifest,
+    Index, Lake, PACKER, PUBNET_PASSPHRASE, PUBNET_URL, PackOptions, build_base, build_recent,
+    next_chunk, open_store, pack_chunk, parse_hash, reindex, write_manifest,
 };
 
-const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR | stellar-archive manifest --store DIR | stellar-archive next --store DIR | stellar-archive index tx|account --store DIR";
+const USAGE: &str = "usage: stellar-archive pack --chunk N --out DIR [--last L] [--concurrency C] [--prev-hash HEX] stellar-archive reindex FILE.lcm OUT_DIR | stellar-archive manifest --store DIR | stellar-archive next --store DIR | stellar-archive index tx|account --store DIR | stellar-archive recent tx|account --store DIR";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -39,12 +39,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let [cmd, name, flag, out] = args.as_slice()
-        && cmd == "index"
+        && (cmd == "index" || cmd == "recent")
         && let Some(index) = parse_index(name)
         && flag == "--store"
     {
         let store = open_store(out)?;
-        let manifest = build_base(store.as_ref(), "pubnet", PUBNET_PASSPHRASE, index).await?;
+        // `recent` prints the manifest unchanged when it is already up to date.
+        let manifest = if cmd == "index" {
+            build_base(store.as_ref(), "pubnet", PUBNET_PASSPHRASE, index).await?
+        } else {
+            build_recent(store.as_ref(), "pubnet", PUBNET_PASSPHRASE, index).await?
+        };
         println!("{}", serde_json::to_string_pretty(&manifest)?);
         return Ok(());
     }

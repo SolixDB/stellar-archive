@@ -9,12 +9,10 @@ use crate::chunk::{ChunkInfo, chunk_path};
 use crate::entries::{BLOCK, ENTRY, EXTRACT, Entry, Shard, parse_entries, shard_of, write_shard};
 use crate::error::Result;
 use crate::header::{Header, format_err};
-use crate::manifest::{Level, Manifest, index_bytes};
+use crate::manifest::{Level, Manifest, index_bytes, ranges};
 
-const SHARD_BITS: u32 = 12;
 /// 16 passes over the key range: one pass holds 1/16 of all entries in memory.
 const PASS_BITS: u32 = 4;
-const SHARDS_PER_PASS: u32 = 1 << (SHARD_BITS - PASS_BITS);
 /// More than any index header needs (under 400 bytes).
 const HEAD: u64 = 1024;
 const READS: usize = 32;
@@ -47,8 +45,13 @@ struct Source {
     body: usize,
     /// First entry of each block.
     fence: Vec<Entry>,
-    /// Bytes of all the chunk's files, for the manifest's `size_bytes`.
-    chunk_bytes: u64,
+}
+
+/// The level a build writes: its name, shard count and chunks.
+struct Target {
+    level: &'static str,
+    shard_bits: u32,
+    chunks: Vec<[u32; 2]>,
 }
 
 /// Merges every sealed chunk's entries of one index into a new `base` level and publishes it in the
@@ -59,20 +62,75 @@ pub async fn build_base(
     network: &str,
     index: Index,
 ) -> Result<Manifest> {
-    let (name, kind, ext) = index.names();
-
-    // 1. The manifest: what is sealed, and the generation that will publish this level.
-    let manifest_path = Path::from(format!("{network_dir}/v1/manifest.json"));
-    let mut manifest = read_manifest(store, &manifest_path).await?;
+    let manifest = read_manifest(store, network_dir).await?;
     if manifest.sealed.is_empty() {
         return Err(format_err("manifest", "no sealed chunks".into()));
     }
+    let target = Target {
+        level: "base",
+        shard_bits: 12,
+        chunks: manifest.sealed.clone(),
+    };
+    build(store, network_dir, network, index, manifest, target).await
+}
+
+/// The same for `recent`: the sealed chunks `base` doesn't cover. Already up to date: nothing is
+/// written and the manifest comes back as it is.
+pub async fn build_recent(
+    store: &dyn ObjectStore,
+    network_dir: &str,
+    network: &str,
+    index: Index,
+) -> Result<Manifest> {
+    let (name, ..) = index.names();
+
+    // 1. What `base` covers; without one, `recent` would have to hold the whole archive.
+    let manifest = read_manifest(store, network_dir).await?;
+    let levels = manifest.indexes.get(name);
+    let Some(base) = levels.and_then(|l| l.get("base")) else {
+        let reason = format!("no {name} base yet: run `index {name}` first");
+        return Err(format_err("manifest", reason));
+    };
+
+    // 2. The sealed chunks it doesn't. The same as `recent` holds now: nothing to do.
+    let in_base = |id: &u32| base.chunks.iter().any(|r| (r[0]..=r[1]).contains(id));
+    let sealed = manifest.sealed.iter().flat_map(|r| r[0]..=r[1]);
+    let chunks = ranges(sealed.filter(|id| !in_base(id)));
+    let recent = levels.and_then(|l| l.get("recent"));
+    if recent.map_or(&[][..], |r| &r.chunks) == chunks {
+        return Ok(manifest);
+    }
+    let target = Target {
+        level: "recent",
+        shard_bits: 8,
+        chunks,
+    };
+    build(store, network_dir, network, index, manifest, target).await
+}
+
+/// Merges the target's chunks into a new generation of its level, then names it in the manifest.
+async fn build(
+    store: &dyn ObjectStore,
+    network_dir: &str,
+    network: &str,
+    index: Index,
+    mut manifest: Manifest,
+    target: Target,
+) -> Result<Manifest> {
+    let (name, kind, ext) = index.names();
+    let Target {
+        level,
+        shard_bits,
+        chunks,
+    } = target;
+
+    // 1. A new folder, named after the generation that will publish it.
     let generation = manifest.generation + 1;
-    let level = format!("{ext}/base/g{generation:06}");
-    let folder = format!("{network_dir}/v1/{level}");
+    let level_path = format!("{ext}/{level}/g{generation:06}");
+    let folder = format!("{network_dir}/v1/{level_path}");
 
     // 2. Every chunk's index, checked against its {id}.json.
-    let ids = manifest.sealed.iter().flat_map(|r| r[0]..=r[1]);
+    let ids = chunks.iter().flat_map(|r| r[0]..=r[1]);
     let sources: Vec<Source> = stream::iter(ids)
         .map(|id| open_source(store, network_dir, network, index, id))
         .buffered(READS)
@@ -82,17 +140,18 @@ pub async fn build_base(
     // 3. Pass by pass: read that part of the key range from every chunk, then write its shards.
     let mut sizes = BTreeMap::new();
     let mut written = 0;
+    let per_pass = 1 << (shard_bits - PASS_BITS);
     for pass in 0..1 << PASS_BITS {
-        let shards = read_shards(store, &sources, pass).await?;
-        let mut puts = stream::iter((pass * SHARDS_PER_PASS..).zip(shards))
+        let shards = read_shards(store, &sources, pass, shard_bits).await?;
+        let mut puts = stream::iter((pass * per_pass..).zip(shards))
             .map(|(shard, mut entries)| {
                 let path = Path::from(format!("{folder}/{shard:03x}.idx"));
                 async move {
                     let id = Shard {
-                        level: "base",
+                        level,
                         generation,
                         shard,
-                        shard_bits: SHARD_BITS,
+                        shard_bits,
                     };
                     let bytes = write_shard(kind, network, &id, Some(PACKER), &mut entries);
                     let size = bytes.len() as u64;
@@ -111,7 +170,7 @@ pub async fn build_base(
     let expected: usize = sources.iter().map(|s| s.count).sum();
     if written != expected {
         return Err(format_err(
-            "base",
+            level,
             format!("{written} entries written, the chunks hold {expected}"),
         ));
     }
@@ -122,35 +181,47 @@ pub async fn build_base(
         .await?;
     if stored != sizes {
         return Err(format_err(
-            "base",
-            format!("{level}: stored files differ from those written"),
+            level,
+            format!("{level_path}: stored files differ from those written"),
         ));
     }
 
     // 5. The manifest last, unless someone else wrote it meanwhile.
-    if read_manifest(store, &manifest_path).await?.generation != manifest.generation {
+    if read_manifest(store, network_dir).await?.generation != manifest.generation {
         return Err(format_err("manifest", "changed during the build".into()));
     }
     manifest.generation = generation;
     manifest.updated_at = humantime::format_rfc3339_seconds(SystemTime::now()).to_string();
-    let base = Level {
-        path: level,
-        shard_bits: SHARD_BITS,
-        chunks: manifest.sealed.clone(),
-    };
+    let old_bytes = index_bytes(store, network_dir, &manifest.indexes).await?;
     let levels = manifest.indexes.entry(name.into()).or_default();
-    levels.insert("base".into(), base);
-    // `base` now covers every sealed chunk, and a chunk may be in only one level.
-    levels.remove("recent");
-    let chunk_bytes: u64 = sources.iter().map(|s| s.chunk_bytes).sum();
-    manifest.size_bytes = chunk_bytes + index_bytes(store, network_dir, &manifest.indexes).await?;
+    if level == "base" {
+        // `base` now covers every sealed chunk, and a chunk may be in only one level.
+        levels.remove("recent");
+    }
+    let new = Level {
+        path: level_path,
+        shard_bits,
+        chunks,
+    };
+    levels.insert(level.into(), new);
+    // Only index levels changed: the chunks' share of `size_bytes` stays.
+    let new_bytes = index_bytes(store, network_dir, &manifest.indexes).await?;
+    manifest.size_bytes = manifest.size_bytes + new_bytes - old_bytes;
     let json = serde_json::to_vec_pretty(&manifest).expect("Manifest serializes");
-    store.put(&manifest_path, json.into()).await?;
+    store.put(&manifest_path(network_dir), json.into()).await?;
     Ok(manifest)
 }
 
-async fn read_manifest(store: &dyn ObjectStore, path: &Path) -> Result<Manifest> {
-    let bytes = store.get(path).await?.bytes().await?;
+fn manifest_path(network_dir: &str) -> Path {
+    Path::from(format!("{network_dir}/v1/manifest.json"))
+}
+
+async fn read_manifest(store: &dyn ObjectStore, network_dir: &str) -> Result<Manifest> {
+    let bytes = store
+        .get(&manifest_path(network_dir))
+        .await?
+        .bytes()
+        .await?;
     serde_json::from_slice(&bytes).map_err(|e| format_err("manifest", e.to_string()))
 }
 
@@ -220,7 +291,6 @@ async fn open_source(
         count,
         body,
         fence,
-        chunk_bytes: info.files.size(),
     })
 }
 
@@ -229,14 +299,16 @@ async fn read_shards(
     store: &dyn ObjectStore,
     sources: &[Source],
     pass: u32,
+    shard_bits: u32,
 ) -> Result<Vec<Vec<Entry>>> {
-    let mut shards = vec![Vec::new(); SHARDS_PER_PASS as usize];
+    let per_pass = 1 << (shard_bits - PASS_BITS);
+    let mut shards = vec![Vec::new(); per_pass as usize];
     let mut reads = stream::iter(sources)
         .map(|s| read_pass(store, s, pass))
         .buffer_unordered(READS);
     while let Some(entries) = reads.try_next().await? {
         for e in entries {
-            shards[(shard_of(e.key, SHARD_BITS) % SHARDS_PER_PASS) as usize].push(e);
+            shards[(shard_of(e.key, shard_bits) % per_pass) as usize].push(e);
         }
     }
     Ok(shards)
