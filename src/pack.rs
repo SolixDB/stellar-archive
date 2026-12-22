@@ -28,9 +28,19 @@ pub struct PackOptions {
     pub concurrency: usize,
     /// Hash of ledger `first - 1`, when known: checks the chain across chunks.
     pub prev_hash: Option<[u8; 32]>,
-    /// Stop at this ledger instead of the chunk's last (tests; tail files later).
+    /// Stop at this ledger instead of the chunk's last (tests).
     pub last: Option<u32>,
 }
+
+/// What `pack_range` wrote. Hashes are lowercase hex.
+struct Packed {
+    files: Files,
+    /// Hash of the ledger before the range.
+    prev_hash: String,
+    first_hash: String,
+    last_hash: String,
+}
+
 /// One ledger as fetched and checked: its record, `.hdr` entry, `previousLedgerHash` and index entries.
 struct Fetched {
     record: Bytes,
@@ -56,17 +66,46 @@ pub async fn pack_chunk(
 ) -> Result<ChunkInfo> {
     let first = first_ledger(opts.chunk);
     let last = opts.last.unwrap_or(u32::MAX).min(first + CHUNK_LEDGERS - 1);
-    let network = lake.passphrase();
-    let path = |ext| Path::from(chunk_path(&opts.network_dir, opts.chunk, ext));
+    let path = |ext: &str| Path::from(chunk_path(&opts.network_dir, opts.chunk, ext));
 
     if let Some(info) = existing(store, &opts.network_dir, opts.chunk, last).await? {
         return Ok(info);
     }
 
+    // The five files, then {id}.json last: it marks a finished chunk.
+    let (prev, threads) = (opts.prev_hash, opts.concurrency);
+    let packed = pack_range(lake, store, path, first, last, prev, threads).await?;
+    let info = ChunkInfo {
+        chunk: opts.chunk,
+        first,
+        last,
+        prev_hash: packed.prev_hash,
+        first_hash: packed.first_hash,
+        last_hash: packed.last_hash,
+        files: packed.files,
+        packer: PACKER.into(),
+        packed_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
+    };
+    let json = serde_json::to_vec_pretty(&info).expect("ChunkInfo serializes");
+    store.put(&path("json"), json.into()).await?;
+    Ok(info)
+}
+
+/// Writes ledgers `first..=last` from the lake as `.lcm`, `.idx`, `.hdr`, `.txidx` and `.acctidx`,
+/// each at `path(extension)`. `prev_hash` and `concurrency` as in `PackOptions`.
+async fn pack_range(
+    lake: &Lake,
+    store: &dyn ObjectStore,
+    path: impl Fn(&str) -> Path,
+    first: u32,
+    last: u32,
+    prev_hash: Option<[u8; 32]>,
+    concurrency: usize,
+) -> Result<Packed> {
     // 1. The .lcm, streamed into a multipart upload; aborted on any error so nothing is left behind.
     let mut upload =
         WriteMultipart::new_with_chunk_size(store.put_multipart(&path("lcm")).await?, PART_SIZE);
-    let lcm = match write_lcm(lake, &mut upload, network, first, last, opts).await {
+    let lcm = match write_lcm(lake, &mut upload, first, last, prev_hash, concurrency).await {
         Ok(lcm) => lcm,
         Err(e) => {
             let _ = upload.abort().await;
@@ -79,7 +118,9 @@ pub async fn pack_chunk(
     //    `reindex`, so a rebuild from the .lcm alone gives the same bytes.
     let headers = &lcm.derived.headers;
     let (first_hash, last_hash) = (hex(&headers[0].hash), hex(&headers[headers.len() - 1].hash));
-    let derived = lcm.derived.files(network, first, &lcm.sha256, Some(PACKER));
+    let derived = lcm
+        .derived
+        .files(lake.passphrase(), first, &lcm.sha256, Some(PACKER));
     let info = |i: usize| file_info(&derived[i].1);
     let files = Files {
         lcm: FileInfo {
@@ -95,7 +136,7 @@ pub async fn pack_chunk(
         store.put(&path(ext), bytes.into()).await?;
     }
 
-    // 3. Every object has the size we wrote, then {id}.json last.
+    // 3. Every object has the size we wrote.
     for (ext, size) in [
         ("lcm", files.lcm.size),
         ("idx", files.idx.size),
@@ -111,20 +152,12 @@ pub async fn pack_chunk(
             ));
         }
     }
-    let info = ChunkInfo {
-        chunk: opts.chunk,
-        first,
-        last,
+    Ok(Packed {
+        files,
         prev_hash: hex(&lcm.prev_hash),
         first_hash,
         last_hash,
-        files,
-        packer: PACKER.into(),
-        packed_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
-    };
-    let json = serde_json::to_vec_pretty(&info).expect("ChunkInfo serializes");
-    store.put(&path("json"), json.into()).await?;
-    Ok(info)
+    })
 }
 
 /// The stored `{id}.json` if this chunk is already complete: same `last`, every file at its size.
@@ -168,11 +201,13 @@ async fn existing(
 async fn write_lcm(
     lake: &Lake,
     upload: &mut WriteMultipart,
-    network: &str,
     first: u32,
     last: u32,
-    opts: &PackOptions,
+    prev_hash: Option<[u8; 32]>,
+    concurrency: usize,
 ) -> Result<Lcm> {
+    let network = lake.passphrase();
+
     // 1. File header first: it's part of the .lcm, so it counts in the sha256 and in every offset.
     let header = write_file_header(network, first, last - first + 1);
     let mut sha = Sha256::new();
@@ -187,12 +222,12 @@ async fn write_lcm(
         headers: Vec::with_capacity(count),
         ..Derived::default()
     };
-    let mut prev = opts.prev_hash;
+    let mut prev = prev_hash;
     let mut first_prev = [0u8; 32];
     let net = network_id(network);
     let mut fetches = stream::iter(first..=last)
         .map(|ledger| fetch_one(lake, net, ledger))
-        .buffered(opts.concurrency);
+        .buffered(concurrency);
 
     for ledger in first..=last {
         // 3. Ledgers 0 and 1 don't exist: empty entries, offset where the next record starts.
