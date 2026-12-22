@@ -28,7 +28,7 @@ pubnet/v1/
 **Updating** (one command, the packer, run only by GitHub Actions)
 
 - **Hourly:** new ledgers → one tail file; rebuild the `tail` index level.
-- **When a chunk fills (~daily):** repack it from the lake, check every ledger's hash chain, merge its entries into `recent`.
+- **When a chunk fills (~daily):** repack it from the lake, check every ledger's hash chain, rebuild `recent` with it.
 - **Monthly:** merge `recent` into `base`. **Weekly:** read chunks back through the public URL and re-check them.
 - The manifest is always written last, so readers never see half-written data.
 
@@ -261,7 +261,7 @@ For each level, in parallel:
 ### Updating
 
 - **Chunk index files are the source; the levels are built from them.** The packer writes each chunk's tx and account entries, sorted, in the same shard file format (`level` = `chunk`, `generation` = 0, `shard` = 0, `shard_bits` = 0, plus `first` and `data_sha256` of the chunk): `chunks/{id:06}.txidx` and `chunks/{id:06}.acctidx`. Like Old Faithful's per-epoch indexes, they are written once and kept: any level can be rebuilt by merging them, without decoding a `.lcm`, and a reader that has the files locally can look up one chunk at a time without the levels. Both can always be rebuilt from the `.lcm` alone.
-- **Sealing a chunk:** merge its `.txidx` / `.acctidx` into `recent` (one linear pass per shard) and rebuild `tail` without it.
+- **Sealing a chunk:** rebuild `recent` from the `.txidx` / `.acctidx` of every sealed chunk `base` doesn't cover, and rebuild `tail` without it. The old `recent` is never an input, so damage in it can't carry over. The hourly job compares `sealed` with what the levels cover, so a build that failed is retried an hour later.
 - **Monthly:** merge `recent` into `base` (one linear pass per shard, shards in parallel across runners); `recent` starts empty. A lost or damaged level, or a new `shard_bits`, is rebuilt the same way from the chunk index files.
 - **Hourly:** rebuild `tail` from the tail files' entries.
 - Merging is not the bottleneck (556M entries/s on one core); moving the files is.
@@ -330,7 +330,7 @@ When the manifest's latest ledger reaches a chunk's last ledger, the chunk is se
 
 1. `pack --chunk N` rebuilds the whole chunk **from the lake**: the same code as the backfill, so every sealed chunk is made and checked the same way. The tail files are not joined.
 2. Its `.hdr` must equal the chunk's tail `.hdr` entries joined in order (cheap cross-check).
-3. The chunk's tx and account entries are merged into new `recent` generations, and `tail` is rebuilt without them (see [Lookup indexes](#lookup-indexes)).
+3. New `recent` generations are built from the chunk index files, with the chunk's tx and account entries, and `tail` is rebuilt without them (see [Lookup indexes](#lookup-indexes)).
 4. The manifest gains the chunk and the new index generations, and drops its tail files.
 5. The tail objects and old index generations are deleted a day later, so readers holding an old manifest (cached 60 s) never hit a missing file.
 
@@ -342,7 +342,7 @@ Data objects (`.lcm`) → small objects (`.idx`, `.hdr`, `.txidx`, `.acctidx`) �
 
 | Workflow | When | Does |
 |---|---|---|
-| `archive-hourly` | Every hour (cron) | Seal any finished chunk (merge its entries into `recent`), write one tail file, rebuild `tail`, abort stale multipart uploads, write the manifest |
+| `archive-hourly` | Every hour (cron) | Seal any finished chunk, rebuild `recent` if a sealed chunk is in no level, write one tail file, rebuild `tail`, abort stale multipart uploads, write the manifest |
 | `archive-backfill` | By hand, with a chunk range | Matrix of `pack --chunk N` jobs in parallel; a final job adds the chunks to the manifest in one write |
 | `archive-index` | By hand, for one index | Merges the `.txidx` or `.acctidx` files of every sealed chunk into a new `base` of that index, on one runner, 1/16 of the key range at a time; then writes the manifest |
 | `archive-monthly` | Monthly | Merge `recent` into a new `base` (shards in parallel); empty `recent`; write the manifest |

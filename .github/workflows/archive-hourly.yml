@@ -1,6 +1,8 @@
 # Every hour: seals each chunk the SDF lake now has whole (pack, same code as the backfill), then
-# writes manifest.json. Nothing to seal: no write. A failed run opens one issue (or comments on it).
-# Rerun-safe: next starts from the manifest, and pack skips chunks already complete.
+# writes manifest.json. Then indexes every sealed chunk the base level doesn't cover (`recent`).
+# Nothing to do: no write. A failed run opens one issue (or comments on it).
+# Rerun-safe: next starts from the manifest, pack skips chunks already complete, and recent compares
+# what is indexed with what is sealed, so a failed index build is retried an hour later.
 name: archive-hourly
 on:
   schedule:
@@ -9,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       max_chunks: { description: "Most chunks to seal in this run", required: true, default: "10" }
-# One writer of manifest.json at a time; shared with archive-backfill.
+# One writer of manifest.json at a time; shared with archive-backfill and archive-index.
 concurrency:
   group: archive-writer
   cancel-in-progress: false
@@ -23,8 +25,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # No secrets in this step: they are only in the step that touches the bucket.
-      - run: cargo build --release --bin stellar-archive
+      # No secrets in this step: they are only in the steps that touch the bucket.
+      - id: build
+        run: cargo build --release --bin stellar-archive
       - name: Seal whole chunks
         env:
           # Empty on a cron run (no inputs): the script falls back to 10.
@@ -69,6 +72,46 @@ jobs:
             cat manifest.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Index new chunks
+        # Its own step: it also runs when there was nothing to seal, or sealing failed.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          AWS_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
+          AWS_REGION: ${{ secrets.B2_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_KEY }}
+          BUCKET: ${{ secrets.B2_BUCKET }}
+        run: |
+          for v in AWS_ENDPOINT AWS_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY BUCKET; do
+            [ -n "${!v}" ] || { echo "::error::secret for $v is not set"; exit 1; }
+          done
+          # GNU time gives peak memory; without it, still time the run.
+          timer=(); [ -x /usr/bin/time ] && timer=(/usr/bin/time -v)
+
+          # One index failing doesn't stop the other; the step still fails at the end.
+          failed=0
+          for index in tx account; do
+            began=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            start=$(date +%s)
+            if ! "${timer[@]}" ./target/release/stellar-archive recent "$index" --store "s3://$BUCKET" \
+              > recent.json 2> time.txt; then
+              cat time.txt
+              echo "::error::recent $index failed"
+              echo "Index $index: failed" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+              continue
+            fi
+            # The manifest comes back unchanged when there was nothing to index.
+            if [[ "$(jq -r .updated_at recent.json)" > "$began" ]]; then
+              secs=$(( $(date +%s) - start ))
+              rss=$(awk -F': ' '/Maximum resident/ {print int($2 / 1024)}' time.txt)
+              chunks=$(jq -c ".indexes.$index.recent.chunks" recent.json)
+              echo "Index $index: built \`recent\` over chunks $chunks in $secs s, peak memory ${rss:-unknown} MB" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Index $index: current" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$failed"
       - name: Report failure
         if: failure()
         env:
