@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::header::format_err;
 use crate::lake::Lake;
 use crate::ledgers::{parse_hash, read_hdr};
+use crate::tail::newest_ledger;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
@@ -195,9 +196,17 @@ pub async fn next_chunk(
     let next = after_sealed(&manifest.sealed)
         .ok_or_else(|| format_err("manifest", "no sealed chunks".into()))?;
 
-    // 3. Whole in the lake = its last ledger is there.
+    // 3. Its last ledger first: one request answers for most hours.
     let last = first_ledger(next) + CHUNK_LEDGERS - 1;
-    Ok(lake.fetch(last).await?.map(|_| next))
+    if !lake.exists(last).await? {
+        return Ok(None);
+    }
+
+    // 4. Then the ones before it, as the lake can have gaps. Those up to `latest` were copied from it.
+    let from = first_ledger(next).max(manifest.latest.ledger + 1);
+    let whole = from > last
+        || newest_ledger(from, last, async |l| lake.exists(l).await).await? == Some(last);
+    Ok(whole.then_some(next))
 }
 
 /// Bytes stored in the current generation of every index level. Older generations don't count.

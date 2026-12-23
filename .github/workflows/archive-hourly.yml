@@ -1,7 +1,8 @@
 # Every hour: seals each chunk the SDF lake now has whole (pack, same code as the backfill), writing
 # manifest.json after each one. Then copies the ledgers after that into one tail file, and indexes every
 # sealed chunk the base level doesn't cover (`recent`). One of these failing doesn't stop the others.
-# Nothing to do: no write. A failed run opens one issue (or comments on it).
+# Nothing to do: no write. A gap in the lake is not a failure: the tail stops before it and the next run
+# goes on from there. No new ledger for 3 hours is one. A failed run opens one issue (or comments on it).
 # Rerun-safe: next and tail start from the manifest, pack skips chunks already complete, and recent
 # compares what is indexed with what is sealed, so a failed index build is retried an hour later.
 name: archive-hourly
@@ -104,6 +105,11 @@ jobs:
             echo "Tail: $range in $(( now - start )) s. Newest ledger closed $age min ago" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "Tail: nothing new in the lake. Newest ledger closed $age min ago" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # The lake fills a gap with its next hourly upload; older than this, it stopped or never will.
+          if (( age > 180 )); then
+            echo "::error::newest ledger closed $age min ago: the lake stopped, or ledger $(jq '.latest.ledger + 1' tail.json) is still missing"
+            exit 1
           fi
       - name: Index new chunks
         # Its own step: it also runs when there was nothing to seal, or sealing failed.

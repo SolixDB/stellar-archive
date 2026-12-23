@@ -1,10 +1,11 @@
 use std::time::SystemTime;
 
+use futures_util::{StreamExt, stream};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 
 use crate::base::{manifest_path, read_manifest};
 use crate::chunk::{CHUNK_LEDGERS, chunk_of, first_ledger};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::header::format_err;
 use crate::lake::Lake;
 use crate::ledgers::parse_hash;
@@ -15,19 +16,18 @@ use crate::pack::pack_range;
 const CONCURRENCY: usize = 32;
 
 /// Copies the ledgers the lake has after the manifest's `latest` into one new tail file, then names
-/// it in the manifest. Stops at the end of the chunk. Nothing new: nothing is written and the
-/// manifest comes back as it is. Any error: the manifest stays as it was.
+/// it in the manifest. Stops at the first missing ledger or the end of the chunk. Nothing new:
+/// nothing is written and the manifest comes back as it is. Any error: the manifest stays as it was.
 pub async fn write_tail(
     lake: &Lake,
     store: &dyn ObjectStore,
     network_dir: &str,
 ) -> Result<Manifest> {
-    // 1. From the ledger after `latest`, up to the lake's newest one in the same chunk.
+    // 1. From the ledger after `latest`, up to the last one before a gap, in the same chunk.
     let mut manifest = read_manifest(store, network_dir).await?;
     let first = manifest.latest.ledger + 1;
     let end = first_ledger(chunk_of(first)) + CHUNK_LEDGERS - 1;
-    let in_lake = async |ledger| Ok(lake.fetch(ledger).await?.is_some());
-    let Some(last) = newest_ledger(first, end, in_lake).await? else {
+    let Some(last) = newest_ledger(first, end, async |l| lake.exists(l).await).await? else {
         return Ok(manifest);
     };
 
@@ -60,25 +60,24 @@ pub async fn write_tail(
     Ok(manifest)
 }
 
-/// The newest of `first..=end` that `exists`; None if `first` doesn't. A binary search, as ledgers
-/// are added in order; if one below it is missing after all, packing the range fails.
+/// The newest of `first..=end` with every ledger from `first` up to it there; None if `first` isn't.
+/// Checks each one in order: the lake can have a later ledger up to an hour before an earlier one.
 pub async fn newest_ledger(
     first: u32,
     end: u32,
     exists: impl AsyncFn(u32) -> Result<bool>,
 ) -> Result<Option<u32>> {
-    if !exists(first).await? {
-        return Ok(None);
-    }
-    // `low` exists; `high` doesn't, or is past the end.
-    let (mut low, mut high) = (first, end + 1);
-    while high - low > 1 {
-        let mid = low + (high - low) / 2;
-        if exists(mid).await? {
-            low = mid;
-        } else {
-            high = mid;
+    let exists = &exists;
+    let mut checks = stream::iter(first..=end)
+        .map(|ledger| async move { Ok::<_, Error>((ledger, exists(ledger).await?)) })
+        .buffered(CONCURRENCY);
+    let mut newest = None;
+    while let Some(check) = checks.next().await {
+        let (ledger, found) = check?;
+        if !found {
+            break;
         }
+        newest = Some(ledger);
     }
-    Ok(Some(low))
+    Ok(newest)
 }

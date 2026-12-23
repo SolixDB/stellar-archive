@@ -59,6 +59,15 @@ impl Lake {
         format!("{}--{start}-{end}/{object}", prefix(start))
     }
 
+    /// Whether the lake has the ledger, without downloading it.
+    pub async fn exists(&self, ledger: u32) -> Result<bool> {
+        match self.http.head(&Path::from(self.object_key(ledger))).await {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The ledger's object, byte for byte, or None if the lake doesn't have it.
     pub async fn fetch(&self, ledger: u32) -> Result<Option<Bytes>> {
         // 1. Fetch; whether a missing ledger is an error is the caller's call.

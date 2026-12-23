@@ -33,10 +33,20 @@ async fn finds_the_newest_ledger() {
             assert_eq!(search(tip, end).await.0, want, "tip {tip}, end {end}");
         }
     }
-    // 2. A whole chunk ahead: a handful of fetches, not one per ledger.
+    // 2. A whole chunk ahead: stops soon after the tip, not at the end of the chunk.
     let (found, asked) = search(820, 16_099).await;
     assert_eq!(found, Some(820));
-    assert!(asked <= 15, "{asked}");
+    assert!(asked <= 800, "{asked}");
+}
+
+/// The lake doesn't always upload in order: a ledger can be missing for an hour while later ones exist.
+#[tokio::test]
+async fn stops_before_a_gap() {
+    for gap in 100..=163 {
+        let exists = async |ledger| Ok(ledger != gap);
+        let want = (gap > 100).then(|| gap - 1);
+        assert_eq!(newest_ledger(100, 163, exists).await.unwrap(), want);
+    }
 }
 
 #[tokio::test]
